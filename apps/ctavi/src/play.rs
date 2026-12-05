@@ -160,6 +160,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("CTAVI_POOL_SMALL", "auto"),
     ("CTAVI_TABLED_REREAD", "1"),
     ("CTAVI_QUEUE_HOST_TEXTURES", "0"),
+    ("CTAVI_TEXTURE_ROOM_PERCENT", "86"),
     // Descriptor heaps' records
     ("CTAVI_HEAP_SYNC_FIRST", "1"),
     ("CTAVI_SYNC_IN_PLACE", "1"),
@@ -396,6 +397,68 @@ fn can_ask() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
+/// A console read that a question started and gave up on. Its thread still waits in
+/// `read_line` and holds the console's input, so a read started after it would get only the
+/// line after the next one: the next question takes this read's line instead.
+type Unanswered = std::sync::Mutex<Option<std::sync::mpsc::Receiver<String>>>;
+static UNANSWERED: Unanswered = std::sync::Mutex::new(None);
+
+/// The line the player types for the question just printed, or `None` when `wait` ran out.
+/// Every question of the start asks here, so one given up on never takes the next one's answer.
+fn answer(wait: Option<std::time::Duration>) -> Option<String> {
+    answer_from(&UNANSWERED, wait, |typed_early| {
+        if typed_early {
+            use windows_sys::Win32::System::Console::{FlushConsoleInputBuffer, GetStdHandle, STD_INPUT_HANDLE};
+            // SAFETY: the process's own input handle; one that is no console's only makes the call fail.
+            unsafe { FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE)) };
+        }
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        line
+    })
+}
+
+/// [`answer`], with the place the unanswered read is kept and the way a line is read given.
+/// `read` is told whether to drop what is typed and not read yet.
+fn answer_from(
+    kept: &Unanswered,
+    wait: Option<std::time::Duration>,
+    read: impl FnOnce(bool) -> String + Send + 'static,
+) -> Option<String> {
+    use std::sync::mpsc::{RecvTimeoutError, TryRecvError, channel};
+    // A line that is already there was typed before this question was shown: not its answer,
+    // and neither are the lines typed after it, which no read has taken yet.
+    let unanswered = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    let early = unanswered.as_ref().map(|rx| rx.try_recv());
+    let typed_early = matches!(early, Some(Ok(_)));
+    let waiting = unanswered.filter(|_| matches!(early, Some(Err(TryRecvError::Empty))));
+    let rx = match (waiting, wait) {
+        (Some(rx), _) => rx,
+        (None, None) => return Some(read(typed_early)),
+        (None, Some(_)) => {
+            let (tx, rx) = channel();
+            std::thread::Builder::new()
+                .name("console-answer".into())
+                .spawn(move || {
+                    let _ = tx.send(read(typed_early));
+                })
+                .ok()?;
+            rx
+        }
+    };
+    let Some(wait) = wait else {
+        return rx.recv().ok();
+    };
+    match rx.recv_timeout(wait) {
+        Ok(line) => Some(line),
+        Err(RecvTimeoutError::Timeout) => {
+            *kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rx);
+            None
+        }
+        Err(RecvTimeoutError::Disconnected) => None,
+    }
+}
+
 /// Whether the first-start offer is still due: auto-detect never wrote to this file (no
 /// `CTAVI_MENU_AUTO` mark) and the offer was not made before.
 fn auto_offer_due(lines: &[(String, String)]) -> bool {
@@ -427,13 +490,7 @@ fn offer_auto_detect(home: &Path) {
     let _ = std::io::stdout().flush();
     // A start nobody watches (a launcher or script with a console of its own) must not wait
     // here for ever: the answer is read on a thread of its own and given up on after a while.
-    let (tx, rx) = std::sync::mpsc::channel();
-    let _ = std::thread::Builder::new().name("auto-offer".into()).spawn(move || {
-        let mut answer = String::new();
-        let _ = std::io::stdin().read_line(&mut answer);
-        let _ = tx.send(answer);
-    });
-    let Ok(answer) = rx.recv_timeout(OFFER_WAIT) else {
+    let Some(answer) = answer(Some(OFFER_WAIT)) else {
         println!();
         println!("No answer: not applied. `ctavi rig --write` or F1 AUTO-DETECT applies them later.");
         if let Err(e) = ctavi_hle::settings::write(&file, &offered_note(&file)) {
@@ -812,19 +869,55 @@ fn finish_preload(done: std::io::Result<std::process::ExitStatus>, warmup_mark: 
                 if crate::preload_resume::on() {
                     crate::preload_resume::clear(mark);
                 }
-                // The marker records a completed preload. Its presence alone matters.
-                let written = mark.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
-                    std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(mark)
-                });
-                if let Err(e) = written {
-                    println!("{}", tr_format("play.preload.marker_failed", &[&mark.display(), &e]));
-                }
+                write_mark(mark);
             }
             println!("{}", tr_format("play.preload.finished", &[&minutes]));
         }
         Ok(s) => println!("{}", tr_format("play.preload.stopped", &[&s, &minutes])),
         Err(e) => println!("{}", tr_format("play.preload.spawn_failed", &[&e])),
     }
+}
+
+/// The marker records a completed preload. Its presence alone matters.
+fn write_mark(mark: &Path) {
+    let written = mark.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
+        std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(mark)
+    });
+    if let Err(e) = written {
+        println!("{}", tr_format("play.preload.marker_failed", &[&mark.display(), &e]));
+    }
+}
+
+/// `ctavi preload` from a shell or a script, over every known pipeline of the whole title:
+/// recorded as the first start's preload window records its own, in the mark the next
+/// `ctavi play` waits for ([`done_mark`], `shared`: CTAVI_WARM_SHARED), so that start does not
+/// run the whole preload a second time (it did, 30.6 min, after a script's
+/// `ctavi preload <game folder> --all` that had just finished).
+/// Not with a named cache (benches, tests): the mark is for the default cache.
+pub(crate) fn record_preload(shared: bool) {
+    if ctavi_core::folders::cache_named() {
+        return;
+    }
+    let (Ok(home), Ok(program)) = (home(), std::env::current_exe()) else { return };
+    let by_content = shared.then(|| shared_mark(&home)).flatten();
+    if let Some(mark) = done_mark(&home, &program, by_content) {
+        write_mark(&mark);
+    }
+}
+
+/// A folder `ctavi preload` was given is the whole title when it is the one the preload window
+/// gives it: the folder of the game's executable (where `prepare` finds [`GAME`]), or the
+/// configured `game_dir`. A subfolder is not: `translate::precompile` reads only what it is given.
+pub(crate) fn is_title_folder(folder: &Path) -> bool {
+    let configured = ctavi_core::Config::load().ok().and_then(|c| c.game_dir);
+    title_folder_in(folder, configured.as_deref())
+}
+
+fn title_folder_in(folder: &Path, configured: Option<&Path>) -> bool {
+    let canonical = |p: &Path| std::fs::canonicalize(p).ok();
+    folder.is_dir()
+        && (folder.join(GAME).is_file()
+            || configured.and_then(canonical).is_some_and(|c| canonical(folder) == Some(c)))
 }
 
 /// `path` without the verbatim prefix `fs::canonicalize` gives it on Windows:
@@ -1040,6 +1133,7 @@ const SAFE_START_LEAVES_OUT: &[&str] = &[
     "CTAVI_TEXTURE_QUALITY",
     "CTAVI_FULLSCREEN",
     "CTAVI_HDR",
+    "CTAVI_ASPECT",
 ];
 
 /// Whether a Shift key is held as the program starts.
@@ -1060,6 +1154,7 @@ fn safe_start() -> bool {
 const SETTINGS_VERSION: u32 = 2;
 /// A `CTAVI_MENU_` name: kept in the file by the menu, never a switch of the run.
 const SETTINGS_VERSION_KEY: &str = "CTAVI_MENU_SETTINGS_VERSION";
+const UPDATE_CHECK: &str = "CTAVI_UPDATE_CHECK";
 /// The version line a launcher puts in a settings file it makes (`ctavi rig`), so the next
 /// start has nothing to ask.
 pub(crate) fn settings_version() -> (&'static str, &'static str) {
@@ -1087,6 +1182,7 @@ fn players_own(key: &str) -> bool {
         "CTAVI_ADVISOR",
         // (The opt-out of the per-start picks, `auto_switches`: the player's own choice.)
         "CTAVI_AUTO_SWITCHES",
+        UPDATE_CHECK,
         PRELOAD_JOBS,
         "CTAVI_FPS_LINE",
         "CTAVI_HUD_SIDE",
@@ -1101,6 +1197,7 @@ fn players_own(key: &str) -> bool {
         "CTAVI_DLSS_PRESET",
         "CTAVI_MOVIE_GATE",
         "CTAVI_SKIP_BINK",
+        "CTAVI_SKIP_START",
         "CTAVI_MFG_UNLOCKER",
         "CTAVI_FORCE_MFG_RTX40",
         "CTAVI_TEXTURE_QUALITY",
@@ -1117,6 +1214,14 @@ fn players_own(key: &str) -> bool {
         "CTAVI_REFLEX",
         "CTAVI_KEY_STICK_MENU",
         "CTAVI_SHOW_CONSOLE",
+        "CTAVI_LOG",
+        // (SCREEN EFFECTS rows of F1.)
+        "CTAVI_NO_VIGNETTE",
+        "CTAVI_NO_AIM_VIGNETTE",
+        "CTAVI_NO_SCREEN_GRADIENT",
+        "CTAVI_NO_SCREEN_OVERLAY",
+        "CTAVI_NO_LENS_FLARE",
+        "CTAVI_NO_DOF",
     ];
     PREFIXES.iter().any(|p| key.starts_with(p)) || NAMES.contains(&key)
 }
@@ -1285,7 +1390,8 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     }
     // 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
     let (mut framegen, mut times) = (o.framegen.is_some(), o.framegen.unwrap_or(2));
-    if let Some(saved) = saved("CTAVI_MENU_FRAMEGEN") {
+    let saved_framegen = saved("CTAVI_MENU_FRAMEGEN");
+    if let Some(saved) = saved_framegen {
         let n = saved.parse::<u32>().ok().filter(|n| (1..=6).contains(n));
         framegen = n.is_some();
         if let Some(n) = n.filter(|n| *n >= 2) {
@@ -1382,7 +1488,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
         let x = *framegen_x.get_or_insert(if framegen { times } else { 0 });
         set("CTAVI_FRAMEGEN_X", &x.to_string());
-        if !s.contains_key("CTAVI_TEXTURE_ROOM_PERCENT") {
+        if !s.contains_key("CTAVI_FRAMEGEN_ROOM_RESERVE") {
             s.insert("CTAVI_TEXTURE_ROOM_PERCENT".to_owned(), if framegen { "80" } else { "86" }.to_owned());
             s.insert("CTAVI_FRAMEGEN_ROOM_RESERVE".to_owned(), "1".to_owned());
         }
@@ -1396,6 +1502,10 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("CTAVI_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("CTAVI_MENU_") && k != "CTAVI_REFLEX") {
+        // The old plain factor remains a fallback for files with no F1 choice.
+        if k == "CTAVI_FRAMEGEN_X" && saved_framegen.is_some() {
+            continue;
+        }
         if k == "CTAVI_TEXTURE_ROOM_PERCENT" {
             s.remove("CTAVI_FRAMEGEN_ROOM_RESERVE");
         }
@@ -1467,6 +1577,10 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // The default exact programs follow ray tracing; any other value set by hand stays.
     if rt != "off" && s.get("CTAVI_EXACT64").is_some_and(|v| v == EXACT64_NO_RT) {
         s.insert("CTAVI_EXACT64".to_owned(), EXACT64_RT.to_owned());
+    }
+    // ASPECT RATIO is a Series X row: a value saved there is not used on Series S.
+    if series_s {
+        s.remove("CTAVI_ASPECT");
     }
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("CTAVI_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
@@ -1630,6 +1744,23 @@ fn tag_name(json: &str) -> Option<&str> {
     Some(&rest[..rest.find('"')?])
 }
 
+/// Whether `CTAVI_UPDATE_CHECK=0` turns the update check off: `--set` first, then the settings
+/// file (ctavi-settings.txt), then the environment. The check runs in `play` itself, which
+/// gets the settings file's switches only when it starts the title, so the environment alone
+/// missed a `CTAVI_UPDATE_CHECK=0` written there.
+fn update_check_off(menu: &[(String, String)], more: &[String], environment: Option<&str>) -> bool {
+    let set = more
+        .iter()
+        .map(|m| ctavi_core::renamed::new_names(m))
+        .filter_map(|m| {
+            let (k, v) = m.split_once('=')?;
+            (k.trim() == UPDATE_CHECK).then(|| v.trim().to_owned())
+        })
+        .next_back();
+    let saved = menu.iter().rev().find(|(k, _)| k == UPDATE_CHECK).map(|(_, v)| v.trim()).filter(|v| !v.is_empty());
+    set.as_deref().or(saved).or(environment).is_some_and(|v| v.trim() == "0")
+}
+
 /// Looks up the newest release in the background while the game starts, and when it is
 /// newer than this build says so in the console and at the top of the picture (the start
 /// notice is put together at the first frame, long after the answer comes). One small
@@ -1637,8 +1768,8 @@ fn tag_name(json: &str) -> Option<&str> {
 /// downloaded or sent but the request. Requires `CTAVI_RELEASE_API` and
 /// `CTAVI_DOWNLOAD_URL`; unset, no upstream release is offered as a Ctavi update.
 /// `CTAVI_UPDATE_CHECK=0` turns it off even with both URLs configured.
-fn check_for_update() {
-    if std::env::var("CTAVI_UPDATE_CHECK").is_ok_and(|v| v.trim() == "0") || release_of(ctavi_hle::start_notice::BUILD).is_none() {
+fn check_for_update(off: bool) {
+    if off || release_of(ctavi_hle::start_notice::BUILD).is_none() {
         return;
     }
     let (Ok(api), Ok(download_at)) = (std::env::var("CTAVI_RELEASE_API"), std::env::var("CTAVI_DOWNLOAD_URL")) else { return };
@@ -1692,8 +1823,7 @@ fn offer_dlss(picked: bool) {
     println!("{}", tr("play.dlss.licence"));
     print!("{}", tr("play.download_multiple"));
     let _ = std::io::stdout().flush();
-    let mut answer = String::new();
-    let _ = std::io::stdin().read_line(&mut answer);
+    let answer = answer(None).unwrap_or_default();
     if answer.trim().to_ascii_lowercase().starts_with('n') {
         let _ = std::fs::create_dir_all(&to);
         let _ = std::fs::write(&declined, "asked once; `ctavi get-dlss` fetches them\r\n");
@@ -1742,8 +1872,7 @@ fn offer_fsr(card: &str) {
     println!("{}", tr("play.fsr.download_size"));
     print!("{}", tr("play.download_multiple"));
     let _ = std::io::stdout().flush();
-    let mut answer = String::new();
-    let _ = std::io::stdin().read_line(&mut answer);
+    let answer = answer(None).unwrap_or_default();
     if answer.trim().to_ascii_lowercase().starts_with('n') {
         let _ = std::fs::create_dir_all(&to);
         let _ = std::fs::write(&declined, "asked once; `ctavi get-fsr` fetches them\r\n");
@@ -1900,8 +2029,7 @@ fn offer_mfg(card: &str, menu_file: &Path) -> bool {
     println!("frame generation (2x) on this card.");
     print!("{}", tr("play.mfg.enable_prompt"));
     let _ = std::io::stdout().flush();
-    let mut answer = String::new();
-    let _ = std::io::stdin().read_line(&mut answer);
+    let answer = answer(None).unwrap_or_default();
     let _ = std::fs::create_dir_all(&to);
     if !answer.trim().to_ascii_lowercase().starts_with('y') {
         let _ = std::fs::write(&declined, "asked once; F1, MFG UNLOCKER turns it on\r\n");
@@ -2182,8 +2310,7 @@ fn check_shader_model() -> Result<()> {
         let yes = if can_ask() {
             print!("{}", tr("play.download_single"));
             let _ = std::io::stdout().flush();
-            let mut answer = String::new();
-            let _ = std::io::stdin().read_line(&mut answer);
+            let answer = answer(None).unwrap_or_default();
             !answer.trim().to_ascii_lowercase().starts_with('n')
         } else {
             true
@@ -2358,6 +2485,12 @@ fn relaunched() -> bool {
     std::env::var_os("CTAVI_MENU_PLAY").is_some() || std::env::var_os("CTAVI_RELAUNCHED_FROM").is_some()
 }
 
+/// The mark a completed preload leaves, there or not: the content mark (`by_content`) when the
+/// start's settings ask for one, else this exe's. `prepare` and `record_preload` both use it.
+fn done_mark(home: &Path, program: &Path, by_content: Option<PathBuf>) -> Option<PathBuf> {
+    by_content.or_else(|| mark_path(home, program))
+}
+
 /// The warmed mark for this exe's bytes, there or not.
 fn mark_path(home: &Path, program: &Path) -> Option<PathBuf> {
     let bytes = std::fs::read(program).ok()?;
@@ -2512,7 +2645,6 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         std::fs::canonicalize(&exe).map_or(exe, |canonical| without_verbatim_prefix(&canonical));
 
     check_shader_model()?;
-    check_for_update();
     if let Some((ram, files)) = ctavi_hle::streamline::ram_and_page_files()
         && let Some(warning) = memory_warning(ram, &files)
     {
@@ -2528,6 +2660,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     #[cfg(windows)]
     offer_auto_detect(&home);
     let mut menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
+    // After the settings file is read: its `CTAVI_UPDATE_CHECK=0` (and `--set`'s) count too.
+    let update_check = std::env::var(UPDATE_CHECK).ok();
+    check_for_update(update_check_off(&menu, &o.more, update_check.as_deref()));
     // Safe start: Shift held while starting leaves the saved picture choices out of this
     // start (the file is not changed), so a choice the PC cannot run (4K with hardware
     // ray tracing stopped before F1 could be opened, 2026-12-01) can be put right in F1.
@@ -2691,7 +2826,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // this exe's bytes: the pipelines are in the host library, which any build of the same translator reads.
     let by_content = shared_marks(&s).then(|| shared_mark(&home)).flatten();
     let warmup_mark = if restart || named_cache || !first_start { None } else { window_mark(&home, &program, by_content.as_deref()) };
-    let preload_mark = (!restart).then(|| by_content.clone().or_else(|| mark_path(&home, &program))).flatten();
+    let preload_mark = (!restart).then(|| done_mark(&home, &program, by_content.clone())).flatten();
     if let Some(mark) = &warmup_mark
         && says_not_preloaded(mark, crate::preload_resume::on())
     {
@@ -2900,13 +3035,56 @@ pub(crate) fn hold_window() {
     if std::io::stdin().is_terminal() {
         print!("{}", tr("play.press_enter_to_close"));
         let _ = std::io::stdout().flush();
-        let _ = std::io::stdin().read_line(&mut String::new());
+        let _ = answer(None);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_question_given_up_on_does_not_take_the_next_answer() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let kept = Unanswered::new(None);
+        let (typed, console) = channel::<String>();
+        let first = answer_from(&kept, Some(Duration::from_millis(10)), move |typed_early| {
+            assert!(!typed_early);
+            console.recv().unwrap_or_default()
+        });
+        assert_eq!(first, None);
+        let typing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = typed.send("n\n".into());
+        });
+        let second = answer_from(&kept, None, |_| "a second read".into());
+        typing.join().unwrap();
+        assert_eq!(second.as_deref(), Some("n\n"));
+        assert!(kept.lock().unwrap().is_none());
+
+        let (late, unanswered) = channel();
+        late.send("typed too late\n".to_string()).unwrap();
+        *kept.lock().unwrap() = Some(unanswered);
+        let third = answer_from(&kept, None, |typed_early| String::from(if typed_early { "y\n" } else { "kept the rest" }));
+        assert_eq!(third.as_deref(), Some("y\n"));
+    }
+
+    #[test]
+    fn the_update_check_follows_the_settings_file_and_set() {
+        let off = |text, items: &[&str], environment| {
+            let more = items.iter().map(|item| (*item).to_owned()).collect::<Vec<_>>();
+            update_check_off(&parse_menu(text), &more, environment)
+        };
+        assert!(!off("", &[], None));
+        assert!(off("", &[], Some("0")));
+        assert!(off("CTAVI_UPDATE_CHECK=1\r\nCTAVI_UPDATE_CHECK=\r\n", &[], Some("0")));
+        assert!(!off("CTAVI_UPDATE_CHECK=1\r\n", &[], Some("0")));
+        assert!(off("CTAVI_UPDATE_CHECK=0\r\n", &[], Some("1")));
+        assert!(off("", &["VICTORY_UPDATE_CHECK=0"], None));
+        assert!(!off("CTAVI_UPDATE_CHECK=0\r\n", &["CTAVI_UPDATE_CHECK=1"], None));
+        assert!(off("CTAVI_UPDATE_CHECK=1\r\nCTAVI_UPDATE_CHECK=0\r\n", &[], None));
+    }
 
     /// The ten newest logs are kept whatever name they were written under,
     /// and other files are left alone.
@@ -2991,11 +3169,11 @@ mod tests {
 
     #[test]
     fn an_older_settings_file_loses_its_engine_switches_once() {
-        let old = "# Saved\r\nCTAVI_MENU_RES=1440\r\nCTAVI_ALIAS_TARGETS=0\r\nCTAVI_TEX_PARK=\r\nCTAVI_AMBIENT=0.8\r\nCTAVI_RELAY=2\r\nCTAVI_TEXTURE_QUALITY=half\r\nCTAVI_PANEL_SEE=25\r\n";
+        let old = "# Saved\r\nCTAVI_MENU_RES=1440\r\nCTAVI_ALIAS_TARGETS=0\r\nCTAVI_TEX_PARK=\r\nCTAVI_AMBIENT=0.8\r\nCTAVI_RELAY=2\r\nCTAVI_TEXTURE_QUALITY=half\r\nCTAVI_PANEL_SEE=25\r\nCTAVI_UPDATE_CHECK=0\r\n";
         let (new, gone) = migrated(old).unwrap();
         assert_eq!(
             new,
-            "# Saved\r\nCTAVI_MENU_RES=1440\r\nCTAVI_AMBIENT=0.8\r\nCTAVI_TEXTURE_QUALITY=half\r\nCTAVI_PANEL_SEE=25\r\nCTAVI_MENU_SETTINGS_VERSION=2\r\n"
+            "# Saved\r\nCTAVI_MENU_RES=1440\r\nCTAVI_AMBIENT=0.8\r\nCTAVI_TEXTURE_QUALITY=half\r\nCTAVI_PANEL_SEE=25\r\nCTAVI_UPDATE_CHECK=0\r\nCTAVI_MENU_SETTINGS_VERSION=2\r\n"
         );
         assert_eq!(gone, ["CTAVI_ALIAS_TARGETS=0", "CTAVI_TEX_PARK=", "CTAVI_RELAY=2"]);
         assert!(migrated(&new).is_none());
@@ -3005,8 +3183,12 @@ mod tests {
         let (again, more) = migrated("CTAVI_MENU_SETTINGS_VERSION=1\r\nCTAVI_THIN=1\r\nCTAVI_MENU_RT=off\r\n").unwrap();
         assert_eq!((again.as_str(), more), ("CTAVI_MENU_RT=off\r\nCTAVI_MENU_SETTINGS_VERSION=2\r\n", vec!["CTAVI_THIN=1".to_owned()]));
         // Nothing to take out: only the version is added.
-        let (plain, none) = migrated("CTAVI_MENU_RES=1440\r\n").unwrap();
-        assert_eq!((plain.as_str(), none.len()), ("CTAVI_MENU_RES=1440\r\nCTAVI_MENU_SETTINGS_VERSION=2\r\n", 0));
+        let (plain, none) = migrated("CTAVI_MENU_RES=1440\r\nCTAVI_LOG=warn,ctavi_gpu::streamline=info\r\n").unwrap();
+        assert_eq!(
+            plain,
+            "CTAVI_MENU_RES=1440\r\nCTAVI_LOG=warn,ctavi_gpu::streamline=info\r\nCTAVI_MENU_SETTINGS_VERSION=2\r\n"
+        );
+        assert!(none.is_empty());
     }
 
     /// RAY TRACING goes to the card's ray tracing cores where it has them, unless the switch
@@ -3261,6 +3443,56 @@ mod tests {
         assert!(crate::preload_resume::path_for(&mark).exists(), "nothing was written or cleared");
     }
 
+    #[test]
+    fn a_preload_from_a_shell_writes_the_mark_the_next_start_waits_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("ctavi.exe");
+        std::fs::write(&program, b"one build").unwrap();
+        let shared = shared_mark_in(dir.path(), "t", "card", 1);
+
+        assert_eq!(done_mark(dir.path(), &program, Some(shared.clone())), Some(shared.clone()));
+        write_mark(&done_mark(dir.path(), &program, Some(shared.clone())).unwrap());
+        assert!(window_mark(dir.path(), &program, Some(&shared)).is_none(), "shared on");
+        assert!(window_mark(dir.path(), &program, None).is_some(), "its own mark is a separate one");
+
+        assert_eq!(done_mark(dir.path(), &program, None), mark_path(dir.path(), &program));
+        write_mark(&done_mark(dir.path(), &program, None).unwrap());
+        assert!(window_mark(dir.path(), &program, None).is_none(), "shared off");
+    }
+
+    #[test]
+    fn only_the_title_folder_is_the_whole_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let title = dir.path().join("game");
+        let sub = title.join("data");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(title.join(GAME), b"").unwrap();
+        let other = dir.path().join("configured");
+        std::fs::create_dir_all(&other).unwrap();
+
+        assert!(title_folder_in(&title, None), "the folder of the game's executable");
+        assert!(!title_folder_in(&sub, None), "a subfolder of it");
+        assert!(!title_folder_in(&title.join(GAME), None), "a file");
+        assert!(title_folder_in(&other, Some(&other)), "the configured game_dir");
+        assert!(title_folder_in(&other.join("."), Some(&other)), "the same folder written another way");
+        assert!(!title_folder_in(&other, Some(&title)), "another folder than the configured one");
+    }
+
+    #[test]
+    fn a_preload_mark_can_be_written_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("launcher");
+        std::fs::write(&program, b"test launcher").unwrap();
+        let mark = mark_path(dir.path(), &program).unwrap();
+        assert!(!mark.parent().unwrap().exists());
+
+        write_mark(&mark);
+        assert!(warmup_mark(dir.path(), &program).is_none());
+        write_mark(&mark);
+        assert!(mark.is_file());
+        assert!(warmup_mark(dir.path(), &program).is_none());
+    }
+
     /// The default bindings are written where there is no file, and a file that is there is
     /// kept as it is, whatever it holds: also an empty one, and a folder of that name.
     #[test]
@@ -3448,9 +3680,10 @@ mod tests {
         assert_eq!(get("CTAVI_NATIVE_1440P"), Some("1"));
         assert_eq!((get("CTAVI_DLSS"), get("CTAVI_DLSS_MODE")), (Some("1"), Some("quality")));
         assert_eq!(get("CTAVI_STREAMLINE_DIR"), Some(r"C:\nvidia"));
-        // frame generation off and not made ready: no swap chain of Streamline's, no memory held back
+        // frame generation off and not made ready: no swap chain of Streamline's, baseline 86% texture room
         assert!(!s.contains_key("CTAVI_FRAMEGEN") && !s.contains_key("CTAVI_FRAMEGEN_X"));
-        assert!(!s.contains_key("CTAVI_FSR_FRAMEGEN") && !s.contains_key("CTAVI_TEXTURE_ROOM_PERCENT"));
+        assert!(!s.contains_key("CTAVI_FSR_FRAMEGEN") && !s.contains_key("CTAVI_FRAMEGEN_ROOM_RESERVE"));
+        assert_eq!(get("CTAVI_TEXTURE_ROOM_PERCENT"), Some("86"));
         // ready, off, with a little memory held back for it, when asked
         let mut o = options();
         o.framegen_ready = true;
@@ -3555,6 +3788,17 @@ CTAVI_MENU_ULTRA=1
     }
 
     #[test]
+    fn the_aspect_ratio_is_a_series_x_choice() {
+        let run = |text: &str| settings(&options(), &parse_menu(text), Some(Path::new("sdk"))).0;
+        let x = run("CTAVI_MENU_CONSOLE=series-x\r\nCTAVI_ASPECT=21:9\r\n");
+        assert_eq!(x.get("CTAVI_ASPECT").map(String::as_str), Some("21:9"));
+        // Left from Series X: not used on Series S (its UI pool is sized for 16:9).
+        let s = run("CTAVI_MENU_CONSOLE=series-s\r\nCTAVI_MENU_S_OUT=1440\r\nCTAVI_ASPECT=21:9\r\n");
+        assert!(!s.contains_key("CTAVI_ASPECT"));
+        assert!(SAFE_START_LEAVES_OUT.contains(&"CTAVI_ASPECT"));
+    }
+
+    #[test]
     fn exact_programs_follow_ray_tracing() {
         let run = |text: &str, more: &[&str]| {
             let mut o = options();
@@ -3580,7 +3824,8 @@ CTAVI_MENU_ULTRA=1
         assert_eq!(get("CTAVI_MENU_DLSS"), Some("off"));
         // nor FSR 3 frame generation, off and not made ready
         assert!(!s.contains_key("CTAVI_FSR_FRAMEGEN") && !s.contains_key("CTAVI_FRAMEGEN_X"));
-        assert!(!s.contains_key("CTAVI_TEXTURE_ROOM_PERCENT"));
+        assert!(!s.contains_key("CTAVI_FRAMEGEN_ROOM_RESERVE"));
+        assert_eq!(get("CTAVI_TEXTURE_ROOM_PERCENT"), Some("86"));
         assert_eq!(get("CTAVI_MENU_FG_TYPE"), Some("auto"));
         // nor when asked: made ready without DLSS, the title's own FidelityFX check stopped the
         // game (#331, #459)
@@ -3694,6 +3939,31 @@ CTAVI_MENU_ULTRA=1
         assert!(!s.contains_key("CTAVI_FSR_FRAMEGEN"));
         // DLSS frame generation itself is fine with DLAA
         assert_eq!(get("CTAVI_FRAMEGEN"), Some("1"));
+    }
+
+    #[test]
+    fn the_saved_framegen_choice_takes_precedence_over_a_legacy_factor() {
+        let sdk = Some(Path::new("sdk"));
+        let mut opts = options();
+        opts.framegen_ready = true;
+        for (text, expected) in [
+            ("CTAVI_MENU_FRAMEGEN=2\nCTAVI_FRAMEGEN_X=4\n", "2"),
+            ("CTAVI_MENU_FRAMEGEN=0\nCTAVI_FRAMEGEN_X=4\n", "0"),
+            ("CTAVI_FRAMEGEN_X=4\n", "4"),
+        ] {
+            let (settings, _) = settings(&opts, &parse_menu(text), sdk);
+            assert_eq!(settings["CTAVI_FRAMEGEN_X"], expected);
+        }
+        let menu = parse_menu("CTAVI_MENU_FRAMEGEN=2\nCTAVI_FRAMEGEN_X=4\n");
+        for key in ["CTAVI_FRAMEGEN_X", "VICTORY_FRAMEGEN_X"] {
+            opts.more = vec![format!("{key}=5")];
+            let (settings, _) = settings(&opts, &menu, sdk);
+            assert_eq!(settings["CTAVI_FRAMEGEN_X"], "5");
+        }
+        opts.more.clear();
+        opts.fg_type = "fsr4".to_owned();
+        let (settings, _) = settings(&opts, &menu, None);
+        assert_eq!(settings["CTAVI_FRAMEGEN_X"], "2");
     }
 
     /// A blanked CTAVI_THIN does not turn DLSS frame generation off: it needs the line.
@@ -4107,7 +4377,8 @@ CTAVI_MENU_S_RES=360
         // Nothing set: off too.
         let (mut s, _) = settings(&options(), &[], Some(Path::new("x")));
         assert!(auto_switches(&mut s, &[], &options()).is_empty());
-        assert!(!s.contains_key("CTAVI_PIPELINE_WORKERS") && !s.contains_key("CTAVI_TEXTURE_ROOM_PERCENT"));
+        assert!(!s.contains_key("CTAVI_PIPELINE_WORKERS"));
+        assert_eq!(s.get("CTAVI_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("86"));
         // --set 0 beats a file's 1.
         let mut o = options();
         o.more = vec![format!("{AUTO_SWITCHES}=0")];
@@ -4119,6 +4390,7 @@ CTAVI_MENU_S_RES=360
         let _ = std::fs::remove_dir_all(&dir);
         // The switch is the player's own line for the settings-version question; the picks never are.
         assert!(players_own(AUTO_SWITCHES));
+        assert!(players_own("CTAVI_NO_VIGNETTE") && players_own("CTAVI_NO_LENS_FLARE"));
         assert!(!players_own("CTAVI_PIPELINE_WORKERS") && !players_own("CTAVI_TEXTURE_ROOM_PERCENT"));
     }
 

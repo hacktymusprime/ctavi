@@ -50,8 +50,6 @@ pub struct BindReport {
     pub missing: Vec<MissingImport>,
 }
 
-/// Writes the prepared copy into `dir` and maps it with the Windows loader.
-///
 /// What a failed load of the game's code copy most likely means. 4551
 /// (`ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION`): Windows' Smart App Control or
 /// another code integrity policy refused the copy, which ctavi writes and
@@ -67,6 +65,8 @@ fn load_hint(code: Option<i32>, has_relocations: bool) -> &'static str {
     }
 }
 
+/// Writes the prepared copy into `dir` and maps it with the Windows loader.
+///
 /// `dir` receives derived game data, so it must be outside the repository.
 pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     ctavi_core::ensure_outside_repo(dir)?;

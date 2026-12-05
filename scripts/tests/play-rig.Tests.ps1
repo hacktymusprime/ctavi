@@ -235,10 +235,21 @@ try {
         It 'records the run with its memory columns, keeping older rows' {
             New-Runs @((Row '' 29))
             $env:FAKE_PLAY_SECONDS = '12'
-            [void](Invoke-Launcher @('-Preload', 'no', '-Try', 'cores'))
+            $out = Invoke-Launcher @('-Preload', 'no', '-Try', 'cores')
             $rows = @(Import-Csv (Join-Path $home_ 'rig-runs.csv'))
             $rows.Count | Should Be 2
-            $rows[1].Variant | Should Match '^cores=(layer|pcores)$'
+            $hybrid = $out -match '(?m)^\s*CPU\s+.*:\s+\d+ fast cores \(\d+ threads\) \+ \d+ slow cores \(\d+ threads\)\s*$'
+            $uniform = $out -match '(?m)^\s*CPU\s+.*:\s+\d+ threads, all alike\s*$'
+            ($hybrid -xor $uniform) | Should Be $true
+            if ($hybrid) {
+                $rows[1].Variant | Should Be 'cores=layer'
+                $out | Should Match 'A/B test cores=layer this start'
+                $out | Should Not Match '-Try cores: this CPU has one kind of core'
+            } else {
+                $rows[1].Variant | Should Be ''
+                $out | Should Match '-Try cores: this CPU has one kind of core; nothing to compare'
+                $out | Should Not Match 'A/B test cores='
+            }
             $rows[1].GameSeconds | Should Be '90'
             $rows[1].CommitStartGB | Should Not BeNullOrEmpty
             $rows[1].PeakGameGB | Should Not BeNullOrEmpty

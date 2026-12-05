@@ -921,14 +921,6 @@ fn translate_programs(
                                 let _ = std::fs::create_dir_all(&dir);
                                 let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{name}.dxil")), &shader.dxil);
                             }
-                            let line = label();
-                            if line.contains("02384a60fda6f2d0") {
-                                let (lds_reads, lds_writes) = emit::defrag_lds_sites();
-                                eprintln!(
-                                    "meet sites={} lds_reads={lds_reads} lds_writes={lds_writes}",
-                                    emit::defrag_meet_sites()
-                                );
-                            }
                             *counter(t, p.stage, 1) += 1;
                             check(shader, bytes, t, checks, label);
                         }

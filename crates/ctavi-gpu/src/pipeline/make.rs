@@ -500,6 +500,10 @@ fn settle<T>(slot: &OnceLock<Option<T>>, built: Option<T>, deferred: bool) -> bo
 }
 
 impl Pending {
+    fn queues_early_as_screen(&self) -> bool {
+        self.screen && screens_first() && screen_early()
+    }
+
     /// Whether a compile the memory guard put off waits for its time to be
     /// tried again.
     fn retry_waits(&self) -> bool {
@@ -1120,7 +1124,7 @@ fn early_start(p: &Arc<Pending>) {
     if p.left_out.is_some() {
         return;
     }
-    let screen = p.screen && screens_first() && screen_early();
+    let screen = p.queues_early_as_screen();
     if !p.shaders.is_empty() && (p.scene_input || screen || super::library::wanted_early(&p.key)) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
@@ -1169,7 +1173,7 @@ fn base_priority(screens_only: bool) -> i32 {
 fn boost(p: &Pending, up: bool) {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
-        OpenThread, SetThreadPriority, THREAD_PRIORITY_NORMAL, THREAD_SET_LIMITED_INFORMATION,
+        OpenThread, SetThreadPriority, THREAD_PRIORITY_NORMAL, THREAD_SET_INFORMATION,
     };
     if !boosting() {
         return;
@@ -1183,7 +1187,9 @@ fn boost(p: &Pending, up: bool) {
     // worker that moved on meanwhile takes its base again at its next
     // pipeline.
     unsafe {
-        let thread = OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, id);
+        // The full right: Wine refuses a priority change through a handle
+        // with only the limited one, which Windows accepts.
+        let thread = OpenThread(THREAD_SET_INFORMATION, 0, id);
         if thread.is_null() {
             return;
         }
@@ -1791,7 +1797,7 @@ impl Queue {
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
         let slow = slow_limit() != usize::MAX
             && super::library::slow(&p.key)
-            && !(p.screen && screen_early());
+            && !p.queues_early_as_screen();
         self.push_as(p, priority, slow)
     }
 
@@ -1807,7 +1813,7 @@ impl Queue {
         if priority == REQUESTED || !slow {
             self.others_at = Some(Instant::now());
         }
-        if p.screen && screens_first() && screen_early() {
+        if p.queues_early_as_screen() {
             // In the screen list since its creation.
             if prev == NOT_QUEUED {
                 self.screen.push_back(p.clone());

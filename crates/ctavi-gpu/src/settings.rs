@@ -23,7 +23,7 @@ pub struct Row {
     pub key: &'static str,
     /// Its name in the menu.
     pub label: &'static str,
-    /// The page it is on (`picture`, `lighting`, `memory`, `framegen`, `display`, `stats`,
+    /// The page it is on (`picture`, `effects`, `lighting`, `memory`, `framegen`, `display`, `stats`,
     /// `controls`, `tools`, `advanced`; PRESETS and PAGE are on every page).
     pub page: &'static str,
     /// (stored value, shown label), in the menu's order. The first is what a start without
@@ -189,6 +189,16 @@ mod tests {
         }
         assert!(preset_rows("custom").is_none());
         assert!(preset_rows("low").is_some());
+    }
+
+    #[test]
+    fn screen_effects_are_on_until_their_switch_is_set() {
+        let all = rows();
+        for k in ["CTAVI_NO_VIGNETTE", "CTAVI_NO_AIM_VIGNETTE", "CTAVI_NO_SCREEN_GRADIENT", "CTAVI_NO_SCREEN_OVERLAY", "CTAVI_NO_LENS_FLARE", "CTAVI_NO_DOF"] {
+            let row = all.iter().find(|r| r.key == k).unwrap();
+            assert_eq!((row.page, row.current(&[])), ("effects", ""), "{k}");
+            assert!(row.saved && !row.live && row.values.iter().any(|(v, _)| *v == "1"), "{k}");
+        }
     }
 
     #[test]

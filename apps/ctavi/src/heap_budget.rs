@@ -185,6 +185,26 @@ pub(super) fn prepare_scene_pool_s(image: &mut PreparedImage, units: u32) -> Res
     Ok(())
 }
 
+/// The render-target heap and scene pool (MB) a Series X scene of `scene`'s
+/// size needs at the aspect ratios the F1 menu offers, when it has more
+/// pixels than the console's 2560x1440; `None` when the stock ones do.
+/// Measured on the retail build with DLSS off (RTX 4090, the world loaded):
+/// 3440x1440 stopped with the stock budgets, ran with 2,600 / 1,000 and with
+/// 3,000 / 1,000, and stopped with 3,000 / 850 (the scene pool's `int3`);
+/// 5120x1440 stopped with 4,500 / 1,400 and 6,000 / 1,600 and ran with
+/// 8,000 / 1,600, the sizes 3840x2160 at DLAA is given (`play.rs`). Some
+/// room above the least that ran.
+pub(super) fn wide_scene(scene: (u32, u32)) -> Option<(u32, u32)> {
+    let pixels = u64::from(scene.0) * u64::from(scene.1);
+    if pixels <= 2560 * 1440 {
+        None
+    } else if pixels <= 3440 * 1440 {
+        Some((3200, 1100))
+    } else {
+        Some((8000, 1600))
+    }
+}
+
 /// `CTAVI_SCENE_POOL_MB=<MB>`: the pool's size, as its count of 64 KiB
 /// units (more than the stock 710 MB, less than 4,096 MB).
 pub(super) fn scene_pool_asked() -> Option<u32> {
@@ -290,6 +310,21 @@ fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wider_scene_gets_the_budgets_it_needs() {
+        // The console's 1440p and the narrower shapes: the stock budgets.
+        for scene in [(2560, 1440), (2304, 1440), (1920, 1440), (2580, 1080), (1920, 1080)] {
+            assert_eq!(wide_scene(scene), None, "{scene:?}");
+        }
+        assert_eq!(wide_scene((3440, 1440)), Some((3200, 1100)));
+        assert_eq!(wide_scene((5120, 1440)), Some((8000, 1600)));
+        // Both inside what the switches accept.
+        for (heap, pool) in [wide_scene((3440, 1440)).unwrap(), wide_scene((5120, 1440)).unwrap()] {
+            assert!(u64::from(heap) << 20 > SERIES_X.stock_heap && heap <= 24 * 1024);
+            assert!(pool * 16 > STOCK_UNITS && pool * 16 <= 0xffff);
+        }
+    }
 
     #[test]
     fn tile_heap_sizes_parse() {

@@ -141,6 +141,7 @@ unsafe extern "system" {
     fn TextOutW(hdc: *mut c_void, x: i32, y: i32, text: *const u16, count: i32) -> i32;
     fn GetTextExtentPoint32W(hdc: *mut c_void, text: *const u16, count: i32, size: *mut GdiSize) -> i32;
     fn GetTextExtentExPointW(hdc: *mut c_void, text: *const u16, count: i32, room: i32, fit: *mut i32, widths: *mut i32, size: *mut GdiSize) -> i32;
+    fn GetTextFaceW(hdc: *mut c_void, count: i32, face: *mut u16) -> i32;
     fn GdiFlush() -> i32;
 }
 
@@ -150,6 +151,99 @@ const FW_NORMAL: i32 = 400;
 const FW_BOLD: i32 = 700;
 /// The smallest text drawn, in pixels.
 const SMALLEST: u32 = 8;
+
+/// The host's name for the first of `families` it has. Wine has no Consolas,
+/// Bahnschrift or Microsoft YaHei UI and draws another face in their place,
+/// a proportional one for Consolas, so a face Wine has comes next in the list.
+fn installed(families: &[&str]) -> (Vec<u16>, bool) {
+    let wide = |name: &str| name.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    // SAFETY: a device context and fonts of our own, each deleted after its
+    // test; every name is a terminated string that outlives its call.
+    let found = unsafe {
+        let dc = CreateCompatibleDC(std::ptr::null_mut());
+        if dc.is_null() {
+            return (wide(families[0]), false);
+        }
+        let found = families.iter().copied().find(|family| {
+            let asked = wide(family);
+            let font = CreateFontW(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, 1, 0, 0, 0, 0, asked.as_ptr());
+            if font.is_null() {
+                return false;
+            }
+            let old = SelectObject(dc, font);
+            if old.is_null() {
+                DeleteObject(font);
+                return false;
+            }
+            let mut got = [0u16; 64];
+            let len = GetTextFaceW(dc, got.len() as i32, got.as_mut_ptr());
+            SelectObject(dc, old);
+            DeleteObject(font);
+            let len = usize::try_from(len).unwrap_or(0).min(got.len());
+            let got = String::from_utf16_lossy(&got[..len]);
+            got.trim_end_matches('\0').eq_ignore_ascii_case(family)
+        });
+        DeleteDC(dc);
+        found
+    };
+    let stand_in = found.is_some_and(|family| family != families[0]);
+    (wide(found.unwrap_or(families[0])), stand_in)
+}
+
+/// The face drawn for `name` on this host ([`installed`]), looked up once,
+/// and whether it stands in for the one asked for.
+fn host_face(name: &'static str) -> &'static (Vec<u16>, bool) {
+    static MONO_FACE: OnceLock<(Vec<u16>, bool)> = OnceLock::new();
+    static UI_FACE: OnceLock<(Vec<u16>, bool)> = OnceLock::new();
+    static CJK_FACE: OnceLock<(Vec<u16>, bool)> = OnceLock::new();
+    match name {
+        CJK => CJK_FACE.get_or_init(|| installed(&[CJK, "Microsoft YaHei"])),
+        UI => UI_FACE.get_or_init(|| installed(&[UI, "Tahoma"])),
+        _ => MONO_FACE.get_or_init(|| installed(&[MONO, "Courier New", "Lucida Console"])),
+    }
+}
+
+/// Consolas' advance, 1126 of its 2048 units an em: a monospaced face standing
+/// in for it is drawn this wide, so the columns the boxes were sized for stay.
+fn consolas_advance(px: u32) -> i32 {
+    ((px * 1126 + 1024) / 2048) as i32
+}
+
+/// The width to ask GDI for so that the stand-in for Consolas advances as far
+/// as Consolas does. GDI takes the asked width as an average and Wine makes
+/// bold one pixel wider, so the width is measured once and corrected.
+fn stand_in_width(name: &[u16], px: u32, bold: bool) -> i32 {
+    static WIDTHS: std::sync::Mutex<Vec<(u32, bool, i32)>> = std::sync::Mutex::new(Vec::new());
+    let mut widths = WIDTHS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&(_, _, width)) = widths.iter().find(|w| (w.0, w.1) == (px, bold)) {
+        return width;
+    }
+    let want = consolas_advance(px);
+    let weight = if bold { FW_BOLD } else { FW_NORMAL };
+    // SAFETY: a device context and a font of our own, deleted before returning;
+    // `name` is a terminated string that outlives the call.
+    let got = unsafe {
+        let dc = CreateCompatibleDC(std::ptr::null_mut());
+        let font = CreateFontW(-(px as i32), want, 0, 0, weight, 0, 0, 0, 0, 0, 0, ANTIALIASED_QUALITY, 0, name.as_ptr());
+        let mut size = GdiSize { cx: want, cy: 0 };
+        if !dc.is_null() && !font.is_null() {
+            let old = SelectObject(dc, font);
+            let zero = [u16::from(b'0'), 0];
+            GetTextExtentPoint32W(dc, zero.as_ptr(), 1, &mut size);
+            SelectObject(dc, old);
+        }
+        if !font.is_null() {
+            DeleteObject(font);
+        }
+        if !dc.is_null() {
+            DeleteDC(dc);
+        }
+        size.cx
+    };
+    let width = (2 * want - got).max(1);
+    widths.push((px, bold, width));
+    width
+}
 
 fn colorref((r, g, b): Rgb) -> u32 {
     u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16)
@@ -407,18 +501,16 @@ impl Canvas {
 
     /// Runs `drawn` with `face` picked into the picture's device context.
     fn with_face<R>(&mut self, face: Face, drawn: impl FnOnce(*mut c_void) -> R) -> R {
-        use windows::core::w;
-        let (name, charset) = match face.name {
-            CJK => (w!("Microsoft YaHei UI"), 134), // GB2312_CHARSET
-            UI => (w!("Bahnschrift"), 0),
-            _ => (w!("Consolas"), 0),
-        };
+        let (name, stand_in) = host_face(face.name);
+        let charset = if face.name == CJK { 134 } else { 0 }; // GB2312_CHARSET
+        let px = face.px.max(SMALLEST);
+        let width = if *stand_in && face.name == MONO { stand_in_width(name, px, face.bold) } else { 0 };
         // SAFETY: a font of our own, picked for the call and deleted after it; `name` is a
         // terminated string that outlives the call.
         unsafe {
             let font = CreateFontW(
-                -(face.px.max(SMALLEST) as i32),
-                0,
+                -(px as i32),
+                width,
                 0,
                 0,
                 if face.bold { FW_BOLD } else { FW_NORMAL },

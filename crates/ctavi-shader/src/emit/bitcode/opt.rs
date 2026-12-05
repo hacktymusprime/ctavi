@@ -7601,6 +7601,10 @@ mod tests {
 
             // Unconditional WARP execution (wave-width-neutral SM 6.6 `write -> read -> read -> overwrite -> read`,
             // 5 -> 4 barriers) so even Windows 10 WARP without `WaveSize(32)` executes every lane & dword.
+            if crate::emit::host::on_wine() {
+                eprintln!("skipping the WARP run: Wine has no WARP adapter");
+                return;
+            }
             let warp = Host::new(true).expect("Microsoft D3D12 WARP adapter required");
             let build_warp_rar_cs = |passes: u32| -> (HostShader, usize) {
                 let (dxil, barriers_left): (Vec<u8>, usize) = with_shader_opt(passes, || {

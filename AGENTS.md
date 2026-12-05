@@ -2,7 +2,7 @@
 
 ## Ctavi Fork Scope
 
-This checkout is Ctavi, a fork of Ctavi. Use `ctavi`, `ctavi-*` and `CTAVI_*`
+This checkout is Ctavi, a fork of Darner. Use `ctavi`, `ctavi-*` and `CTAVI_*`
 for its executable, crates and settings. Preserve original licenses, credits
 and historical upstream links. The issue and pull-request workflow below
 applies to `hacktymusprime/ctavi`, the configured `origin` repository.

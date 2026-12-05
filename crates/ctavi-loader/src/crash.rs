@@ -98,11 +98,42 @@ fn append_record(file: &std::path::Path, text: &str) -> std::io::Result<()> {
     let mut file = std::fs::OpenOptions::new().create(true).append(true).open(file)?;
     // Formatting directly into the file can append fragments separately.
     // Use one append, with no lock to acquire from an exception handler.
+    // Under Wine, records that two threads append at the same time can
+    // interleave. There the file is locked for the write. The wait is
+    // bounded, and the record is written anyway if the lock never comes.
+    if on_wine() {
+        lock_briefly(&file);
+    }
     if file.write(record.as_bytes())? == record.len() {
         Ok(())
     } else {
         // Retrying a short write could put another report between its pieces.
         Err(Error::new(ErrorKind::WriteZero, "incomplete crash record append"))
+    }
+}
+
+/// Whether this runs under Wine (its ntdll exports `wine_get_version`).
+fn on_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: plain lookups in ntdll, which is always loaded.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
+}
+
+/// Takes the file's lock, trying for a bounded time: a thread that faulted
+/// while holding it lets it go when its handle closes. The lock goes with the
+/// handle.
+fn lock_briefly(file: &std::fs::File) {
+    for _ in 0..10_000 {
+        match file.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => std::thread::yield_now(),
+            _ => return,
+        }
     }
 }
 

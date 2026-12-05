@@ -89,6 +89,7 @@ pub unsafe fn apply() -> Vec<String> {
                 std::env::set_var(var, v);
                 std::env::set_var(marker, "1");
             },
+            // SAFETY: the caller's: no other thread yet.
             None => unsafe {
                 std::env::remove_var(var);
                 std::env::remove_var(marker);
@@ -258,20 +259,46 @@ fn is_empty_dir(p: &Path) -> bool {
     std::fs::read_dir(p).map_or(true, |mut d| d.next().is_none())
 }
 
+/// Copy on the destination volume and publish the completed directory in one rename.
+fn copy_cache(from: &Path, to: &Path, parent: &Path) -> io::Result<()> {
+    if to.try_exists()? {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "the destination already exists"));
+    }
+    if crate::policy::is_within(parent, from).map_err(io::Error::other)? {
+        return Err(io::Error::other("the new cache's parent is inside the old cache"));
+    }
+    let staging = tempfile::Builder::new().prefix(".ctavi-cache-move-").tempdir_in(parent)?;
+    copy_tree(from, staging.path(), &mut |src, dst| fs::copy(src, dst).map(|_| ()))?;
+    fs::rename(staging.path(), to)?;
+    let _ = staging.keep();
+    Ok(())
+}
+
 /// Moves the shader cache: renamed on the same drive, else copied, then the old one deleted
 /// (it is ours and made again when missing). A new folder that already holds a cache is used
 /// as it is and the old one kept.
 fn move_cache(from: &Path, to: &Path) -> String {
+    let Some(parent) = to.parent() else {
+        return format!("Shader cache: choose a folder below {}. The old cache {} is kept.", to.display(), from.display());
+    };
+    if from.parent().is_none() {
+        return format!("Shader cache: cannot move the drive root {}. Choose a cache subfolder.", from.display());
+    }
+    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
     if nested(from, to) {
         return format!("Shader cache: {} and {} are one inside the other; not moved.", from.display(), to.display());
     }
     if to.exists() && !is_empty_dir(to) {
         return format!("Shader cache: {} already holds files and is used as it is; the old cache {} is kept.", to.display(), from.display());
     }
-    if let Some(parent) = to.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    if let Err(e) = fs::create_dir_all(parent) {
+        return format!("Shader cache: could not prepare {} ({e}). The old cache {} is kept.", parent.display(), from.display());
     }
-    let _ = std::fs::remove_dir(to);
+    if let Err(e) = fs::remove_dir(to)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        return format!("Shader cache: could not prepare {} ({e}). The old cache {} is kept.", to.display(), from.display());
+    }
     // F1's SAVE AND RESTART NOW starts us while the last run may still be saving its pipeline
     // library: a folder with an open file cannot be renamed, so wait for it a little.
     let same_drive = |a: &Path, b: &Path| a.components().next() == b.components().next();
@@ -282,7 +309,7 @@ fn move_cache(from: &Path, to: &Path) -> String {
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
     println!("Shader cache: copying {} to {} (other drive, this can take a few minutes) ...", from.display(), to.display());
-    match copy_tree(from, to, &mut |src, dst| fs::copy(src, dst).map(|_| ())) {
+    match copy_cache(from, to, parent) {
         Ok(()) => match std::fs::remove_dir_all(from) {
             Ok(()) => format!("Shader cache: moved to {}.", to.display()),
             Err(e) => format!("Shader cache: copied to {}; the old one at {} could not all be deleted ({e}).", to.display(), from.display()),
@@ -308,6 +335,69 @@ mod tests {
         assert!(same(Path::new(r"D:\Ctavi\"), Path::new(r"d:\ctavi")));
         assert!(nested(Path::new(r"D:\ctavi"), Path::new(r"D:\ctavi\cache")));
         assert!(!nested(Path::new(r"D:\ctavi"), Path::new(r"D:\ctavi-cache")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_cache_copy_keeps_the_source_and_hides_the_destination() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let from = root.path().join("old");
+        let to = root.path().join("new");
+        fs::create_dir(&from).unwrap();
+        fs::write(from.join("a-readable.bin"), "first").unwrap();
+        let locked = from.join("b-locked.bin");
+        fs::write(&locked, "second").unwrap();
+
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(&locked).unwrap();
+        assert!(copy_cache(&from, &to, root.path()).is_err());
+        assert!(!to.exists());
+        assert_eq!(fs::read_to_string(from.join("a-readable.bin")).unwrap(), "first");
+
+        drop(held);
+        copy_cache(&from, &to, root.path()).unwrap();
+        assert_eq!(fs::read_to_string(to.join("a-readable.bin")).unwrap(), "first");
+        assert_eq!(fs::read_to_string(to.join("b-locked.bin")).unwrap(), "second");
+        assert!(from.is_dir());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_cache_move_rejects_a_drive_root() {
+        let cache = tempfile::tempdir().unwrap();
+        let drive = Path::new(r"Q:\");
+        assert!(move_cache(cache.path(), drive).contains("choose a folder below"));
+        assert!(move_cache(drive, cache.path()).contains("cannot move the drive root"));
+        assert!(cache.path().is_dir());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_empty_destination_that_is_in_use_is_rejected_before_copying() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const DIRECTORY_OPEN: u32 = 0x0200_0000;
+        const SHARE_READ_AND_WRITE: u32 = 1 | 2;
+
+        let root = tempfile::tempdir().unwrap();
+        let from = root.path().join("source");
+        let to = root.path().join("destination");
+        fs::create_dir(&from).unwrap();
+        fs::create_dir(&to).unwrap();
+        fs::write(from.join("shader.bin"), "shader").unwrap();
+
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(DIRECTORY_OPEN)
+            .share_mode(SHARE_READ_AND_WRITE)
+            .open(&to)
+            .unwrap();
+        let message = move_cache(&from, &to);
+        assert!(message.contains("could not prepare"), "{message}");
+        assert!(from.join("shader.bin").is_file());
+        assert!(is_empty_dir(&to));
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+        drop(held);
     }
 
     #[test]

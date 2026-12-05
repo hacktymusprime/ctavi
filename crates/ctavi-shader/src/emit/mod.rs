@@ -193,6 +193,14 @@ pub fn helper_own() -> bool {
     *ON.get_or_init(|| std::env::var_os("CTAVI_HELPER_OWN").is_none_or(|v| v != "0"))
 }
 
+/// Whether a pixel program's guarded quad read (`quad_read_guarded`) takes a helper lane of
+/// the quad as present, as the console's whole-quad mode has it in EXEC
+/// (`CTAVI_QUAD_HELPERS=0`: only the lanes `waveActiveBallot` names, which leaves helpers out).
+pub fn quad_helpers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CTAVI_QUAD_HELPERS").is_none_or(|v| v != "0"))
+}
+
 pub fn uniform_guest_loads() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("CTAVI_UNIFORM_GUEST_LOADS").is_none_or(|value| value != "0"))
@@ -509,7 +517,8 @@ pub(crate) fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
 /// written as the one host operation the driver makes the same instruction
 /// of, instead of spelled out in operations every host agrees on.
 /// `CTAVI_RDNA_FLOAT`: a set of [`rdna`]'s bits (decimal or `0x` hex); all
-/// of them when it is unset, `0` none. Nothing on other hosts.
+/// of them when it is unset on RDNA, `0` none. On other hosts only
+/// explicitly selected [`rdna::NEUTRAL`] bits count.
 ///
 /// Measured on an RX 7900 XTX (a frame of the yard, replayed turn by turn with
 /// and without): the title's dispatches and draws 18.4 -> 17.6 ms, 0.4 of it
@@ -519,11 +528,12 @@ pub(crate) fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
 ///
 /// Part of the translation: the shader cache keys on it ([`host_settings`]).
 pub fn rdna_float() -> u32 {
-    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *BITS.get_or_init(|| {
-        let value = std::env::var("CTAVI_RDNA_FLOAT").ok();
-        parse_set(value.as_deref(), rdna::ALL, rdna::ALL)
-    })
+    configured_rdna_float().unwrap_or(rdna::ALL) & rdna::ALL
+}
+
+fn configured_rdna_float() -> Option<u32> {
+    static BITS: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| std::env::var("CTAVI_RDNA_FLOAT").ok().as_deref().and_then(parse_mask))
 }
 
 /// The bits of [`rdna_float`].
@@ -541,6 +551,11 @@ pub mod rdna {
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
     pub const ALL: u32 = 15;
+    /// Bits that other hosts can opt into. [`LEGACY`] can change the sign of
+    /// zero, so it stays disabled by default on those hosts. On an
+    /// RTX 2080 Ti (house save, Series S 2560x1440 DLSS Performance, hardware
+    /// ray tracing) it took 2.9 ms off the card's frame (51.6 -> 48.9 ms).
+    pub const NEUTRAL: u32 = LEGACY;
 }
 
 /// Loop limits of single programs (`CTAVI_SHADER_LOOP_LIMIT_OF=<hash>:<limit>,...`, in any
@@ -609,13 +624,15 @@ fn translating_loop_limit() -> Option<u32> {
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
 /// testing.
 fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
-    let parsed = value
-        .map(str::trim)
-        .and_then(|v| match v.strip_prefix("0x") {
-            Some(hex) => u32::from_str_radix(hex, 16).ok(),
-            None => v.parse().ok(),
-        });
-    parsed.map_or(unset, |n| n & all)
+    value.and_then(parse_mask).map_or(unset, |n| n & all)
+}
+
+fn parse_mask(value: &str) -> Option<u32> {
+    let value = value.trim();
+    match value.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => value.parse().ok(),
+    }
 }
 
 /// Every `CTAVI_*` switch the translator's sources name (`build.rs`,
@@ -771,6 +788,8 @@ pub fn with_program_loop_limit<R>(container: &[u8], f: impl FnOnce() -> R) -> R 
 
 mod mesh_link;
 pub use mesh_link::{link_mesh, link_pixel, mesh_link_enabled, mesh_requires_link};
+mod postfx;
+pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
 mod water_tile_append;
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -794,6 +813,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     if lower::host_max_wave() == 32 && c.digest == water_tile_append::CONTAINER_ID {
         water_tile_append::rewrite(&mut native)?;
     }
+    postfx::apply(&mut native);
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
@@ -3379,6 +3399,10 @@ mod tests {
         // The runtime checks the container hash: no hash or a wrong one is
         // refused. (Recent runtimes also take sixteen 0x01 bytes, a bypass
         // value; ours works with older ones too.)
+        // vkd3d-proton does not check it, so under Wine there is nothing to see.
+        if super::host::on_wine() {
+            return;
+        }
         let mut wrong = ps.dxil[4..20].to_vec();
         wrong[0] ^= 1;
         for digest in [&[0u8; 16][..], &wrong] {
@@ -5765,5 +5789,97 @@ mod barycentric_tests {
                 "{err}"
             );
         }
+    }
+
+    /// A wave64 mesh program of two console waves (128 threads) with one generic output and
+    /// `words` as its code, emitted with [`lower::mesh_counts_exact`] on and off: each
+    /// translation, validated, with how many times the requested counts were declared.
+    fn wave64_mesh_counts(words: &[u32]) -> [(HostShader, u32); 2] {
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: true,
+            vgprs: 10,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ms(crate::native::MeshIo {
+                outputs: vec![crate::native::VsOutput { usage: Usage::Generic, row: 0, param: 0, fp16: false, pack2: false }],
+                clip_cntl: 0,
+                threads: 128,
+                max_vertices: 128,
+                max_primitives: 128,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let mut texcoord = element("TEXCOORD", 0, 0);
+        texcoord.usage = 1;
+        let mut position = element("SV_Position", 3, 1);
+        position.usage = 0xF;
+        let osg1 = container::signature(&[texcoord, position], false);
+        let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        [true, false].map(|on| {
+            let before = lower::TEST_MESH_COUNTS_EXACT.replace(Some(on));
+            lower::TEST_MESH_COUNTS_SET.set(0);
+            let ms = emit(&c, &native, &p, &st, &io, &res).expect("the mesh program translates");
+            lower::TEST_MESH_COUNTS_EXACT.set(before);
+            validate(&ms);
+            (ms, lower::TEST_MESH_COUNTS_SET.get())
+        })
+    }
+
+    /// The end of [`wave64_mesh_counts`]'s programs: a primitive (0, 1, 2) of every lane, `v8`
+    /// as its vertex's generic output, a position.
+    const MESH_EXPORTS: [u32; 13] = [
+        0x7E08_02F2, // v_mov_b32 v4, 1.0
+        0x7E0A_02F2, // v_mov_b32 v5, 1.0
+        0x7E0C_02F0, // v_mov_b32 v6, 0.5
+        0x7E0E_02F2, // v_mov_b32 v7, 1.0
+        0x7E12_02FF, // v_mov_b32 v9, prim
+        1 << 10 | 2 << 20, // triangle (0, 1, 2)
+        0xF800_0941, // exp prim v9, off, off, off done
+        0x0000_0009,
+        0xF800_0201, // exp param0 v8, off, off, off
+        0x0000_0008,
+        0xF800_08CF, // exp pos0 v4, v5, v6, v7 done
+        0x0706_0504,
+        0xBF81_0000, // s_endpgm
+    ];
+
+    /// The console compiler's request for a mesh group's outputs: thread 0 sends the counts
+    /// (here 3 vertices, 1 primitive) and, on that path, exports one culled primitive; then a
+    /// barrier every thread passes, and the exports. `CTAVI_MESH_COUNTS=exact` declares the
+    /// requested counts after that barrier (`MS_VS_LinearDepthPreSkin`'s device losses on the
+    /// Arc A770, 2026-12-04); off, the declared maxima at the start. Both validate.
+    #[test]
+    fn a_mesh_request_gives_the_counts_with_the_switch() {
+        let mut words = vec![
+            0xBE80_047E, // s_mov_b64 s[0:1], exec
+            0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+            0xBF88_0007, // s_cbranch_execz past the request's path
+            0xBEFC_03FF, // s_mov_b32 m0, 3 | 1 << 12
+            3 | 1 << 12,
+            0xBF90_0009, // s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)
+            0xBF8C_0000, // s_waitcnt 0
+            0x7E12_7081, // v_bfrev_b32 v9, 1 (a culled primitive)
+            0xF800_0941, // exp prim v9, off, off, off done
+            0x0000_0009,
+            0xBF8C_FF0F, // s_waitcnt expcnt(0)
+            0xBEFE_0400, // s_mov_b64 exec, s[0:1]
+            0xBF8A_0000, // s_barrier
+        ];
+        words.extend(MESH_EXPORTS);
+        let [(exact, set), (maxima, unset)] = wave64_mesh_counts(&words);
+        assert_eq!(set, 1, "with the switch, the counts follow the barrier");
+        assert_eq!(unset, 0, "without it, the declared maxima at the start");
+        assert_ne!(exact.dxil, maxima.dxil);
+        // A program without a request keeps the maxima, switch or not.
+        let [(_, plain), _] = wave64_mesh_counts(&MESH_EXPORTS);
+        assert_eq!(plain, 0);
     }
 }

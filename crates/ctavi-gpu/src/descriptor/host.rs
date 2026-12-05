@@ -545,18 +545,35 @@ pub(crate) fn neutral_all_kinds() -> bool {
     *ON.get_or_init(|| std::env::var_os("CTAVI_NEUTRAL_ALL_KINDS").is_none_or(|v| v != "0"))
 }
 
-/// The gray (0x80 in every channel) stand-in texture of `kind`, made once.
+/// The gray stand-in for this kind. Cache a successful allocation and retry
+/// a failed allocation at most once a second for each kind.
 fn neutral_of(kind: Neutral) -> Option<&'static ID3D12Resource> {
-    NEUTRALS[kind as usize].get_or_init(|| make_neutral(kind)).as_ref()
+    static RETRY_AT: [std::sync::Mutex<u64>; 4] = [const { std::sync::Mutex::new(0) }; 4];
+    let index = kind as usize;
+    let texture = &NEUTRALS[index];
+    if let Some(made) = texture.get() {
+        return Some(made);
+    }
+    let mut retry_at = RETRY_AT[index].lock().unwrap_or_else(|e| e.into_inner());
+    texture.get().or_else(|| {
+        if crate::host::coarse_ms() < *retry_at {
+            return None;
+        }
+        if let Some(made) = make_neutral(kind) {
+            return Some(texture.get_or_init(|| made));
+        }
+        *retry_at = crate::host::coarse_ms().saturating_add(1_000);
+        None
+    })
 }
 
-static NEUTRALS: [std::sync::OnceLock<Option<ID3D12Resource>>; 4] = [const { std::sync::OnceLock::new() }; 4];
+static NEUTRALS: [std::sync::OnceLock<ID3D12Resource>; 4] = [const { std::sync::OnceLock::new() }; 4];
 
 /// Whether `raw` is one of the gray stand-ins made so far ([`neutral_of`]).
 fn is_neutral(raw: usize) -> bool {
     NEUTRALS
         .iter()
-        .any(|n| n.get().and_then(Option::as_ref).is_some_and(|t| windows::core::Interface::as_raw(t) as usize == raw))
+        .any(|n| n.get().is_some_and(|t| windows::core::Interface::as_raw(t) as usize == raw))
 }
 
 /// Makes the gray stand-in of `kind` ([`neutral_of`]): one level of
@@ -6177,6 +6194,9 @@ impl HostHeap {
             return None;
         }
         let fast = fast_list_views();
+        // The staging cache is shared across destination heaps. Use the
+        // process-wide setting. A view can be reused by a different destination.
+        let stage_raw_twins = raw_twins();
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
             if views.is_none() {
@@ -6291,9 +6311,11 @@ impl HostHeap {
                             }
                             let at = made.at;
                             let slot_main = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views_start + at as usize * views_step };
-                            let slot_twin = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views_start + (at + 1) as usize * views_step };
+                            let slot_twin = stage_raw_twins.then(|| D3D12_CPU_DESCRIPTOR_HANDLE {
+                                ptr: views_start + (at + 1) as usize * views_step,
+                            });
                             let mut bias = 0;
-                            let Some(kept) = make_twinned(&made.view, slot_main, Some(slot_twin), Some(&mut bias)) else {
+                            let Some(kept) = make_twinned(&made.view, slot_main, slot_twin, Some(&mut bias)) else {
                                 views.made.remove(&words);
                                 return None;
                             };
@@ -6320,9 +6342,10 @@ impl HostHeap {
             {
                 return None;
             }
-            let twin = twinned(&view);
+            let twin_slot = stage_raw_twins.then(|| views.slot(at + 1));
+            let twin = twin_slot.is_some() && twinned(&view);
             let mut bias = 0;
-            let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)), Some(&mut bias))?;
+            let kept = make_twinned(&view, views.slot(at), twin_slot, Some(&mut bias))?;
             let stride_word = view_stride_word(&view) | (bias << ctavi_shader::emit::VIEW_START_SHIFT);
             let texture = is_texture_view(&view);
             let buf_copy = if fast && !texture && matches!(view, View::Placed(..)) && placed_texture(&view).is_none() {
@@ -10023,6 +10046,11 @@ mod tests {
                 )
             }
             .unwrap();
+            // vkd3d-proton reports buffer support where the Vulkan driver has
+            // it, which can include these formats; then the view is valid there.
+            if crate::resource::on_wine() && support.Support1.0 & D3D12_FORMAT_SUPPORT1_BUFFER.0 != 0 {
+                continue;
+            }
             assert_eq!(support.Support1.0 & D3D12_FORMAT_SUPPORT1_BUFFER.0, 0);
             assert!(
                 !buffer_view_ok(format, 0, 16, 0, false, 4096, false),

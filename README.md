@@ -2,7 +2,7 @@
 
 # Ctavi
 
-Ctavi is a rebranded fork of [Ctavi](https://github.com/tyr0nsur/Darner),
+Ctavi is a rebranded fork of [Darner](https://github.com/tyr0nsur/Darner),
 itself derived from VIctory. Original licenses and contributor credits are
 preserved in [LICENSE](LICENSE) and [CREDITS.md](CREDITS.md).
 
@@ -36,7 +36,7 @@ early development: one game runs so far, and compatibility with others varies.
 >
 > 1. **The play log**, in `%LOCALAPPDATA%\ctavi\logs\`: the newest
 >    `ctavi-play-<date>-<time>-<number>.log` (from `ctavi.exe`) or
->    `ctavi-nvidia-<date>-<time>.log` (from the script launcher). The window
+>    `ctavi-nvidia-<date>-<time>-<pid>.log` (from the script launcher). The window
 >    shows its path at the start, on the line `Log: ...`.
 > 2. **The crash log**: `%LOCALAPPDATA%\Ctavi\data\<title id>\crashes.log`, and,
 >    if there is one from that run, the newest `ctavi-<date>-<time>-<number>.crash.log`
@@ -91,12 +91,12 @@ early development: one game runs so far, and compatibility with others varies.
    signed): "More info", then "Run anyway".
 
 Ctavi uses `CTAVI_*` settings, `ctavi.toml`, `ctavi-settings.txt`, and
-`%LOCALAPPDATA%\ctavi`. Existing `CTAVI_*` settings and the Ctavi data
+`%LOCALAPPDATA%\ctavi`. Existing `DARNER_*` settings and the Darner data
 directory are not migrated automatically. To reuse data without moving it,
 set `CTAVI_HOME` to the desired directory and translate saved setting keys to
 `CTAVI_*`. Automatic release checks are inactive unless both
 `CTAVI_RELEASE_API` (a release JSON API with `tag_name`) and
-`CTAVI_DOWNLOAD_URL` are configured as HTTPS URLs. Upstream Ctavi releases
+`CTAVI_DOWNLOAD_URL` are configured as HTTPS URLs. Upstream Darner releases
 are not Ctavi binaries.
 
 Every setting of the in-game **F1** menu, what it does and what it costs, is explained in
@@ -168,7 +168,8 @@ bindings file keeps the gamepad pictures.
   start and normally from then on. So the first start translates and builds
   every shader before the game's first frame, says so on the console, and then
   plays at the usual frame rate. It takes a while, and it doesn't happen again
-  for that version (a mark is kept in `%LOCALAPPDATA%\ctavi\warmed`). The
+  for that version (a mark is kept in `%LOCALAPPDATA%\ctavi\warmed`; a
+  `ctavi preload --all` of the game folder run beforehand leaves it too). The
   older behaviour, play ten seconds and start the game again, is still there:
   `--set CTAVI_WARMUP_RESTART=10`.
 - <a id="mfg-unlocker"></a>**RTX 20 and 30 cards: DLSS multi frame generation
@@ -411,7 +412,7 @@ title reads). Steam starts `ctavi.exe` itself:
 Options, requirements in full and the details are under
 [How to run it](#how-to-run-it).
 
-Ctavi began as a fork of VIctory and is tuned for
+Ctavi is a fork of Darner (derived from VIctory) and is tuned for
 **NVIDIA RTX** cards.
 
 ## The F1 menu: every setting explained
@@ -449,7 +450,7 @@ suggests what to change.
 | Setting | Options | Default | What it does | Performance |
 | --- | --- | --- | --- | --- |
 | **PRESETS** | CUSTOM, ULTRA PERFORMANCE, LOW, MEDIUM, HIGH, VERY HIGH, MAX (HIGHEST QUALITY) | **CUSTOM** | Sets resolution, console, DLSS, ray tracing and the lighting rows at once (see the table below). Changing any of those rows afterwards turns it back to CUSTOM. Needs a restart. | The biggest single lever. ULTRA PERFORMANCE gives the most fps and uses the least memory. MAX is the heaviest by far. |
-| **PAGE** | PICTURE, LIGHTING, MEMORY, FRAME GENERATION, DISPLAY AND INFO, STATS PANEL, CONTROLS, TOOLS, ADVANCED | **PICTURE** | Which group of settings is shown. Never saved. The menu always opens on PICTURE. | None. |
+| **PAGE** | PICTURE, SCREEN EFFECTS, LIGHTING, MEMORY, FRAME GENERATION, DISPLAY AND INFO, STATS PANEL, CONTROLS, TOOLS, ADVANCED | **PICTURE** | Which group of settings is shown. Never saved. The menu always opens on PICTURE. | None. |
 
 What each preset sets:
 
@@ -470,13 +471,27 @@ passes (see LIGHTING) stay at their defaults in every preset.
 | Setting | Options | Default | What it does | Performance |
 | --- | --- | --- | --- | --- |
 | **RESOLUTION** (Series X) | 2560X1440, 1920X1080 TO 2560X1440, 3840X2160 | **2560X1440** | The size the game draws at. "1920x1080 to 2560x1440" draws at 1080p and shows the result at 1440p. | One of the largest GPU costs. 1440p draws about 1.8 times the pixels of 1080p. 4K draws 2.25 times the pixels of 1440p and uses much more VRAM. |
-| **RESOLUTION** (Series S) | 1280X720 (THE GAME), 1113X626, 960X540, 640X360 (ARMS FLICKER) | **1280X720 (THE GAME)** | These sizes are for 1920x1080 output. At 1440p or 4K the row shows the selected mode and, with DLSS configured, the scene size it targets if DLSS starts. For example, 4K Ultra Performance targets 1280x720. Without DLSS the output stays at 1080p. No DLAA on Series S: it stops the game during boot. | Smaller is faster. Avoid 640x360: the character's arms flicker. |
+| **RESOLUTION** (Series S) | 1280X720 (THE GAME), 1113X626, 960X540, 640X360 (ARMS FLICKER) | **1280X720 (THE GAME)** | These sizes are for 1920x1080 output. With DLSS configured at 1440p or 4K, the row shows the mode and scene size DLSS will target if it starts. Select the row to see the mode you chose. For example, Quality at 4K targets Ultra Performance at 1280x720. Without DLSS the output stays at 1080p. No DLAA on Series S: it stops the game during boot. | Smaller is faster. Avoid 640x360: the character's arms flicker. |
 | **CONSOLE** | SERIES X, SERIES S (FASTER) | **SERIES X** | Which Xbox the game believes it runs on. Series X has more detail, longer view distance and larger textures. Series S is the cut-down version. | **Series S is much lighter** on GPU, CPU, RAM and VRAM. Use it on 8 GB cards or slower PCs. Series X looks better. |
 | **DLSS/FSR4** | QUALITY, BALANCED, PERFORMANCE, ULTRA PERFORMANCE, DLAA (NATIVE), OFF | **QUALITY** | NVIDIA upscaling, or with FRAME GEN TYPE FSR 4 the scale of AMD's FSR 4 upscaler (then OFF is QUALITY). The game draws a smaller picture and DLSS (or FSR 4) rebuilds it at full size. DLAA draws at full size and only smooths edges. DLSS needs an RTX card. OFF shows the picture exactly as the game draws it. | Quality > Balanced > Performance > Ultra Performance, from best looking to fastest. DLAA is the slowest DLSS mode (native resolution) and the sharpest. OFF costs nothing extra but has no upscaling. |
 | **DLSS MODEL** | DEFAULT, AUTO (BY MODE), K, J, M, L | **DEFAULT** | Which DLSS model does the upscaling. DEFAULT is the one the game ships with. AUTO uses NVIDIA's recommendation for the mode: M for Performance, L for Ultra Performance, K otherwise. | Small differences in sharpness and ghosting. The newer models (K, M, L) cost a little more GPU time. |
 | **RAY TRACING** | OFF, SOFTWARE, HARDWARE | **OFF** | The game's ray-traced light, shadows and reflections. SOFTWARE runs them in shaders. HARDWARE runs them on the card's RT cores and is still a trial. With OFF, the LIGHT ESTIMATE stands in for them. | **Big GPU cost** either way. HARDWARE also uses a lot more VRAM (above 10 GB at Max). OFF is by far the fastest. |
 | **GPU** | AUTO, then each graphics card in the PC | **AUTO** | Which card runs the game on a PC with more than one. AUTO uses the card the monitor is plugged into, otherwise the one with the most memory. | Pick your fastest card if AUTO picks wrong. |
 | **FRAME RATE CAP** | NONE, 120, 60, 30 (THE GAME) | **NONE** | The most frames per second shown. 30 is what the console runs at. | A cap that your PC can always reach keeps frame pacing even, the card cooler and quieter. It never raises fps. |
+
+### SCREEN EFFECTS
+
+All are ON by default, as the game draws them. Each needs a restart. See
+[Turning screen effects off](#turning-screen-effects-off).
+
+| Setting | What OFF removes |
+| --- | --- |
+| **VIGNETTE** | The picture's own vignette |
+| **AIM AND SPEED VIGNETTE** | The darker vignette when aiming or moving fast |
+| **DARK SCREEN EDGES** | The darkening at the top, bottom and sides |
+| **SCREEN OVERLAY** | The full-screen texture over the picture |
+| **LENS FLARE** | Lens flare |
+| **DEPTH OF FIELD** | The blur of what is nearer or farther than the focus |
 
 ### LIGHTING
 
@@ -596,7 +611,7 @@ only to test a problem, and change it back if nothing improves.
 | **NARROW GPU BARRIERS** | OFF, ON | **OFF** | The waits between pieces of GPU work cover only what is used instead of everything. | Can be faster. Turn it OFF if the picture breaks. |
 | **INDIRECT BATCH** | 2, 1, 0 OFF | **2** | Draws the game lets the card work out are sent in batches. Higher stages batch more. Lower it if parts of the picture go missing. | 2 is **faster** (less CPU). |
 | **CARD COMPARES FROM (KB)** | 64, 1024 | **64** | The smallest game buffer whose changes are checked on the card instead of the CPU. 64 checks more buffers on the card. | 64 uses **less CPU**, a little more **VRAM**. |
-| **CONSTANTS HEAP IN PLACE** | OFF, ON | **OFF** | The game's small graphics heap lives in card memory directly instead of as copies. | A test. Turn it OFF if the picture breaks. |
+| **CONSTANTS HEAP IN PLACE** | AUTO, OFF, ON | **AUTO** | The game's small graphics heap lives in card memory directly instead of as copies. With AUTO nothing is placed: the heap is not arranged for it. | A test. Turn it OFF if the picture breaks. |
 | **THIN LISTS** | ON, OFF | **ON** | The game's drawing calls are recorded on this program's own threads. Frame generation needs this or ASYNC SUBMIT. | Usually **faster**. |
 | **JOIN PARTS** | 8, 1 (OFF) | **8** | How many parts of the game's work are sent to the card as one. 8 sends fewer, bigger pieces. | 8 uses **less CPU**. |
 | **ASYNC SUBMIT (FRAME GEN WITHOUT THIN)** | OFF, ON | **OFF** | Work for the card is sent from a separate thread, in order. Lets frame generation run with THIN LISTS off. | Only needed with THIN LISTS off. |
@@ -611,6 +626,27 @@ only to test a problem, and change it back if nothing improves.
 - **Too dark**: raise LIGHT ESTIMATE to 1, or use GRAY SHADOW LIFT.
 - **Odd colors in reflections**: turn REFLECTION ESTIMATE off.
 - **Picture broken after an update**: TOOLS > CLEAR SHADER CACHE, then RESET ALL TO PLAY DEFAULTS if it is still broken.
+
+## Turning screen effects off
+
+**F1 > EFFECTS** (the SCREEN EFFECTS page) has a row for each: set it to OFF, then SAVE AND RESTART NOW.
+Behind the rows are these switches, all off by default (ported from VIda):
+
+| Switch | What it removes |
+| --- | --- |
+| `CTAVI_NO_VIGNETTE=1` | The picture's own vignette |
+| `CTAVI_NO_SCREEN_GRADIENT=1` | The dark edges: the top, bottom and sides darkened, most at night |
+| `CTAVI_NO_SCREEN_OVERLAY=1` | The whole-screen texture blended over the picture (an experiment in VIda against a dark band at the top) |
+| `CTAVI_NO_AIM_VIGNETTE=1` | The darker vignette when aiming or moving fast. The exposure metering then stays as it is in those moments |
+| `CTAVI_NO_LENS_FLARE=1` | Lens flare |
+| `CTAVI_NO_DOF=1` | Depth of field |
+
+The first three and `CTAVI_NO_DOF` change shaders, which are then translated again, once.
+`CTAVI_NO_AIM_VIGNETTE` and `CTAVI_NO_LENS_FLARE` patch the 1.0.2.1 executable; another build
+is left alone, and said so.
+
+`ctavi.exe play --set CTAVI_NO_VIGNETTE=1 --set CTAVI_NO_SCREEN_GRADIENT=1`, or the same
+`NAME=1` lines in `ctavi-settings.txt`.
 
 ## Every CTAVI_ setting
 
@@ -854,7 +890,7 @@ For logs and tests:
 | `CTAVI_SWEEP_PRESS_BY_ROOM` | 0 = off | on (not set) | *Advanced.* Memory counts as short for the sweep when textures are being held back for room, not only by the card's raw use. Without it, textures could wait up to 32 s in a cutscene. | Textures arrive sooner when VRAM is full. |
 | `CTAVI_TEXTURE_KEEP` | 0, 1 (older rules) | on (not set: keep up to 10 minutes) | *Advanced.* While the card has room, idle texture copies are kept for up to ten minutes instead of a few seconds. 0 or 1 go back to older rules that let idle textures go sooner, so they had to be uploaded again. | Uses more VRAM while there is room; fewer re-uploads. |
 | `CTAVI_TEXTURE_KEEP_FREE_MB` | a number of MB (0 to 8192) | 512 MB | *Advanced.* How much of the card's memory budget first uploads of textures leave free. A run that filled its 8 GB card to the budget had the driver refuse work and end the game. More free space makes the sweep drop textures the scene uses. | Higher is safer on small cards; textures may reload more. |
-| `CTAVI_TEXTURE_ROOM_PERCENT` | a percentage, 50 to 97 | not set: the video memory budget less 768 MB or 5% (at least 90% of it); 80 with frame generation on, 86 with it ready | *Advanced.* How much of the video memory Windows gives the game may be filled with textures. Lower leaves more room for frame generation, render targets and other programs, but textures may load later. | Lower uses less VRAM; textures may show blurry for longer. |
+| `CTAVI_TEXTURE_ROOM_PERCENT` | a percentage, 50 to 97 | 86 in ctavi.exe (even with frame generation off), 80 with frame generation on; not set otherwise (the video memory budget less 768 MB or 5%, at least 90% of it) | *Advanced.* How much of the video memory Windows gives the game may be filled with textures. Lower leaves more room for frame generation, render targets and other programs, but textures may load later. | Lower uses less VRAM; textures may show blurry for longer. |
 | `CTAVI_TEXTURE_SOFT_MB` | a number of MB (0 = none) | 3000 MB in ctavi.exe, none otherwise | *Advanced.* Past this much texture memory, textures idle for a while are let go down to it. Unlike CTAVI_TEXTURE_BUDGET_MB it never refuses a new texture. | Keeps texture memory in check; textures may reload more. |
 | `CTAVI_VIEW_START_REMAINDER` | 0 = off | on; off on AMD cards | *Advanced.* Structured buffer views that start between two 16-byte boundaries are read from the right element (dark neon signs). AMD's shader compiler crashed building pipelines with it, so on AMD cards it starts off unless set. | Off: the old reads (some signs may go dark); in the shader cache key, so shaders are made again. |
 | `CTAVI_TEXTURE_SUPERSEDED` | 1 = on | off (not set) | *Advanced, under test.* When the game puts a texture of another size where an older texture was, the older one's copy is let go once nothing uses it and it went unused for 2 seconds, whatever memory is left. Before, it stayed up to ten minutes. | Less texture memory as the game streams the city in; a texture the game goes back to is loaded again. |
@@ -976,7 +1012,7 @@ For logs and tests:
 | `CTAVI_RAW_HIGH` | 1 = on | off (not set) | *Advanced.* Lets some compute shaders whose memory addresses cannot be fully traced translate instead of being refused. Changing it makes the shaders build again, so expect stutters until they are rebuilt. | Not measured. |
 | `CTAVI_RAW_VIEWS` | 0, 1 (0 = off) | 1 (on) | *Advanced.* Keeps a raw copy of every buffer view, for shaders that pick buffers by a number they compute. Needs a card that takes very large view tables. 0 makes such shaders read the game's views directly, as before. | Not measured. |
 | `CTAVI_RAW_VIEW_CLAMP` | 0, 1 (0 = off) | 1 (on) | *Advanced.* Raw buffer views are cut to the size of the buffer behind them. 0 uses the size the game asked for without checking. | Not measured. |
-| `CTAVI_RDNA_FLOAT` | a number (bit set), 0 = none | all | *Advanced.* On AMD Radeon cards only: some console float operations are written as the card's own single instruction. No effect on NVIDIA cards. Changing it makes the shaders build again, so expect stutters until they are rebuilt. | None on NVIDIA; faster on an RX 7900 XTX (18.4 to 17.6 ms). |
+| `CTAVI_RDNA_FLOAT` | a number (bit set), 0 = none | all on AMD RDNA, 0 elsewhere | *Advanced.* Some console float operations use fewer host instructions. On AMD RDNA all bits count. On other cards `2` opts into the short legacy multiply, which can change the sign of zero. Changing the setting makes the shaders build again, so expect stutters until they are rebuilt. | Faster: RX 7900 XTX 18.4 to 17.6 ms; RTX 2080 Ti 2.9 ms off the card's frame (bit 2). |
 | `CTAVI_ROOT_CACHE` | 0 = off | on (not set) | *Advanced.* Pipelines with the same layout share one compiled layout object instead of each making its own. | Faster pipeline creation, less memory. |
 | `CTAVI_SAFE_SINGLE_WAVE` | 0 = off | on (not set) | *Advanced.* Some 64-thread compute shaders get an exact translation instead of an approximate one that broke sums and shared results. 0 was a test while foliage flickered. Changing it makes the shaders build again, so expect stutters until they are rebuilt. | Not measured. |
 | `CTAVI_SAMPLER_ORDER` | 0 = off | on (not set) | *Advanced.* Texture samplers are given to the driver in the same order every run, so the driver's own shader cache finds pipelines again. 0 makes them in whatever order comes, so pipelines get rebuilt every start. | Faster starts, fewer stutters; 0 brings shader rebuilds. |
@@ -1321,7 +1357,7 @@ For logs and tests:
 | `CTAVI_PLACED_CONSTANTS` | 0, 1 (0 = off) | 1 (on) | *Advanced.* Small data a drawing list reads right after a buffer copy earlier in the same list is snapshotted on the card, so it sees what the copy wrote. Only with buffer copies done on the card (CTAVI_COPIES_IN_PLACE, on by default). | Not measured. |
 | `CTAVI_PLACED_REUSE` | 1 = on | off (not set) | *Under test.* A buffer of placed constants that a descriptor slot still shows when its list is done waits aside and goes back to the card's scratch pool once the slot lets it go, instead of being let go. Without it nearly every placed constant takes a new buffer (a 10-minute RX 6700 XT run made 34,454, 126 s of making and 37 s waiting for them), which may be what fills a part of RDNA 2 cards' memory before they lose the device. The 10-second memory line counts them ("back later"). | Not measured. |
 | `CTAVI_PORT_CBV_PLACE` | 0, 1 (0 = off) | 1 (on, only matters with CTAVI_PORT_CONSTANTS=1) | *Advanced.* With the constants heap used in place, small data buffers in it are given to the card where they are instead of being copied. | Not measured. |
-| `CTAVI_PORT_CONSTANTS` | 0, 1 (1 = on) | on (not set), except on RTX 30 cards | *Advanced.* The game's small graphics heap is used by the card directly where it lies in memory, instead of as copies, where the memory allows it. In players' logs of v2026.12.02.02 it placed nothing ("refused: not one stretch of a section"), so on or off made no difference there. A test. Also in F1: ADVANCED > CONSTANTS HEAP IN PLACE. | Measured much slower in one earlier test where it took effect (2.6 to 3.3 fps against 18.5 to 18.9 off: the card read it over the bus). Turn it off if the picture breaks. |
+| `CTAVI_PORT_CONSTANTS` | 0, 1 (1 = on) | not set (AUTO in F1): the card side still looks for the heap, except on RTX 30 cards, but the heap is not arranged for it, so nothing is placed | *Advanced.* The game's small graphics heap is used by the card directly where it lies in memory, instead of as copies, where the memory allows it. In players' logs of v2026.12.02.02 it placed nothing ("refused: not one stretch of a section"), so on or off made no difference there. A test. Also in F1: ADVANCED > CONSTANTS HEAP IN PLACE. | Measured much slower in one earlier test where it took effect (2.6 to 3.3 fps against 18.5 to 18.9 off: the card read it over the bus). Turn it off if the picture breaks. |
 | `CTAVI_QUICK_FIND` | 0, 1 (0 = off) | 1 (on) | *Advanced.* Each drawing thread remembers its last answers to which buffer copy holds an address, instead of searching the shared list each time. | Faster: the search was 7% of the drawing threads' time. |
 | `CTAVI_RANGE_LOCK` | 0, 1 (1 = on) | off (not set) | *Advanced.* Reads of game memory wait only for memory remaps that touch the same addresses, instead of for every remap. While the world streams, remaps happen most of the time. | Aims to cut waiting (up to 550 ms a frame summed over threads at scene changes in another fork); not on by default. |
 | `CTAVI_RANGE_MEMO` | 0, 1 (0 = off) | 1 (on) | *Advanced.* Each buffer copy remembers more of the ranges it already took whole, so a range asked for again is not read again. 0 remembers only the last and the longest. | Faster: some 60 MB a frame were being read again from game memory without it. |
@@ -1430,9 +1466,12 @@ For logs and tests:
 | --- | --- | --- | --- | --- |
 | `CTAVI_CONTROLS` | keyboard, gamepad, dualsense, empty = auto | auto (not set) | Which input the game reads. Auto shows controller prompts (keyboard ones when mouse and keyboard is on); keyboard makes the game always see keyboard and mouse with keyboard prompts; gamepad and dualsense are controllers only, dualsense reading a PS5 controller directly. Also in F1: CONTROLS > CONTROLS. | None. |
 | `CTAVI_DUALSENSE` | 0 = off, 1 = always, unset = auto | auto (not set) | Reading PlayStation controllers (DualSense and DualShock 4) directly. Auto reads them only while no Xbox-style controller is connected; 1 reads them alongside; 0 never. | None. |
-| `CTAVI_DS_TRIGGERS` | 1, 2, 3 | off (not set) | 1: a DualSense read directly (`CTAVI_DUALSENSE`) gets the title's adaptive-trigger effects (resistance and weapon stops over the part of the pull the title asks for, released when an effect ends) and trigger rumble as trigger vibration. 2: a fixed full-strength effect, to check that the pad takes it. 3: two of the title's PlayStation presets (brake curve on the left, rifle break on the right), to feel them. Only for the known build; any other leaves the triggers alone. | None. |
-| `CTAVI_DS_TRIGGER_RUMBLE` | wall | vibration (not set) | With CTAVI_DS_TRIGGERS=1: trigger rumble as a firm wall instead of a vibration. | None. |
-| `CTAVI_DS_LIGHTBAR` | #RRGGBB, red, amber, magenta, white | the pad's own (not set) | The light bar colour of a DualSense read directly. | None. |
+| `CTAVI_DS_TRIGGERS` | 0 = off, 1, 2, 3 | on with a PlayStation controller (not set) | On (unset or `1`): a DualSense read directly (`CTAVI_DUALSENSE`) gets the title's adaptive-trigger effects, read as the PS5 build's handler reads them (feedback, per-zone feedback, weapon, vibration, per-zone vibration and slope on L2 and R2; each kept until the title changes or releases it, as in lobomfz/VIctory-xmem#273), the PS5 R2 vehicle throttle notch and PS5 rumble motor split (`lobomfz/VIctory-xmem#367`), and trigger rumble as trigger vibration. Both triggers are released when the pad connects. `0`: off. `2`: a fixed full-strength effect, to check that the pad takes it. `3`: two of the title's PlayStation presets (brake curve on the left, rifle break on the right), to feel them. Only for the known build; any other leaves the triggers alone. | None. |
+| `CTAVI_DS_TRIGGER_RUMBLE` | wall | vibration (not set) | With CTAVI_DS_TRIGGERS active: trigger rumble as a firm wall instead of a vibration. | None. |
+| `CTAVI_DS_HAPTICS` | 0 = off, 1 = on | on with a PlayStation controller (not set) | The PS5 build's haptics on a DualSense's actuators: the title's `PadHaptics` submix (sounds meant for the pad) is played on channels 3 and 4 of the controller's USB audio endpoint through WASAPI, as the PS5 build does. Wired (USB) only. Only for the known build; any other leaves the mixer alone. From lobomfz/VIctory-xmem#273. | Next to none (one copy of 256 samples a mixer frame). |
+| `CTAVI_HAPTICS_GAIN_DB` | a number of dB | 8 | With CTAVI_DS_HAPTICS active: the haptics' gain. The title asks +14 dB on PC with a PS5 controller, which clips the loudest events. | None. |
+| `CTAVI_HAPTICS_LOG` | 1 = on | off (not set) | With CTAVI_DS_HAPTICS active: logs the haptics' levels and frame counts every 5 s. | None. |
+| `CTAVI_DS_LIGHTBAR` | #RRGGBB, red, amber, magenta, white | the title's (not set) | The light bar colour of a DualSense read directly. Unset, with CTAVI_DS_TRIGGERS active the light bar shows the colours the title's PS5 effects ask for (police lights and the like), as in lobomfz/VIctory-xmem#273. | None. |
 | `CTAVI_GENERIC_PADS` | 0 = off | on (not set) | Reads generic USB and Bluetooth controllers that are neither Xbox nor PlayStation pads (no-name "USB Gamepad" pads, Logitech in DirectInput mode, Switch Pro Controller). 0 ignores them. | None. |
 | `CTAVI_HID_PADS` | 0 = off | on (not set) | Reads a Stadia controller (USB or Bluetooth), which Windows does not show as an Xbox pad. 0 does not look for one. | None. |
 | `CTAVI_TRAINER` | 1 = on | off (not set) | For a mod menu that runs inside the game (the Z-ROX trainer): it gets the controller's buttons through a shared page, so RB + D-pad left opens it, and while it is open the D-pad, A, B, LB and RB drive the menu, not the game. The page is Zettrox's (`cgbj-controller-hold.patch`, GPL-3.0). | None. |
@@ -1491,6 +1530,7 @@ For logs and tests:
 | `CTAVI_MENU_CONSOLE` | series-x, series-s | series-x | Which Xbox the game believes it runs on, as saved by the F1 menu. Series X has more detail, longer view distance and larger textures; Series S is the cut-down version. Also in F1: PICTURE > CONSOLE. | Series S is much lighter on GPU, CPU, RAM and VRAM; use it on 8 GB cards or slower PCs. |
 | `CTAVI_SKIP_TITLE_ASSERTS` | 1 = on | off (not set) | *Under test.* When the game stops on one of its own checks ("unhandled exception 0x80000003 ... breakpoint" in the play log) at a place where its code would go on, the check is stepped over and logged once instead. Seen at start (+0x31f50, +0x1dac734) and in the intro movies (+0x1330a44, #360). A check that failed may still end the game later. | None while nothing stops. |
 | `CTAVI_SKIP_BINK` | 1 = movies that play once, all = every movie | off (not set) | Skips the game's videos until the game world is first shown. 1 skips logos and intros; all also skips looping videos such as menu backgrounds, which then stay dark. Videos during play (mission cutscenes) always play: skipping one crashed the game (#211). Also in F1: DISPLAY AND INFO > SKIP INTRO VIDEOS (1). | None. |
+| `CTAVI_SKIP_START` | 1 = on | off (not set) | Answers the game's start screen for you: the one that waits for A (Enter on the keyboard) before anything loads. A is pressed for 0.2 s every 2 s on the controller the game sees, from the start until the game world is first shown, and not while the F1 menu is open. For unattended test and benchmark runs, and for going straight in. With CTAVI_SKIP_BINK=1 the start needs no input at all. | None. |
 | `CTAVI_ALLOW_MODDED` | 1 = on | off (not set) | *Advanced.* Lets the 1440p picture and the DLSS/FSR upscaling patches be applied to a game executable that is not the known retail build (for example a modded copy). Without it, such a copy is refused with a message instead of being patched. | None. |
 | `CTAVI_CACHE_CORES` | 1 = on | off (not set) | *Advanced.* On processors with two parts, one with a larger cache (such as AMD X3D chips), keeps the whole game on the larger-cache part. Off: on a 9950X3D it lost about a third of the frame rate in cutscenes; only a boat scene gained about 9%. | Slower in most scenes in that test. |
 | `CTAVI_CLZERO_ASK` | 1 = on | off (not set) | *Advanced.* When emulating console-only CPU instructions, ask Windows about the memory every time instead of remembering its answers. Remembering saved many seconds of CPU per frame. | 1 is much slower. |
@@ -1620,7 +1660,7 @@ For logs and tests:
 | `CTAVI_IMAGE_WATCH` | name=offset:bytes, ... | off (not set) | Logs chosen values from the game's memory once a second, e.g. its own streaming counters, to compare two runs. |
 | `CTAVI_INPLACE_PROBE` | 0, 1, 2 | 0 (off) | Tests what this PC's graphics driver allows for using memory in place, and writes a census of which game memory could be used that way to the log (30 and 150 seconds in). 2 also briefly opens a part of the game's own memory. |
 | `CTAVI_INPLACE_PROBE_MB` | a number of MB (at most 1024) | 64 MB | How much memory the CTAVI_INPLACE_PROBE test uses. |
-| `CTAVI_LAND_READS` | 0, 1 (1 = on) | off (not set) | Counts whether the CPU reads what shaders wrote back into game memory before the card writes it again, and logs which ranges are never read (input for CTAVI_LAND_LEAVE). |
+| `CTAVI_LAND_READS` | 0, 1 (1 = on) | off (not set) | Counts whether the CPU reads what shaders wrote back into game memory before the card writes it again, and logs which ranges are never read (input for CTAVI_LAND_LEAVE), and the places in Ctavi's code and in other code that touch them first, each named by its module (the game's own code is ctavi-image-….dll; a touch inside the C runtime's memcpy is put on its caller). |
 | `CTAVI_LIST_PUT_CHECK` | 0, 1, 2 | 0 (off) | 1 logs the first time a drawing list's write position or limit is not zero where it should be, with the game code that called; 2 also sets them back to zero. |
 | `CTAVI_LIST_SLOTS` | a comma list of shader hash prefixes | none (not set) | For frame listings: after a draw by one of the named pixel shaders, lists which textures it can pick and what the game and the program hold there. For texture bugs. |
 | `CTAVI_LOG` | error, warn, info, debug, trace, or a filter | info | How much is written to the log. debug and trace write much more, but only in diagnostics builds; the normal release logs info and above. |
@@ -1754,6 +1794,7 @@ For logs and tests:
 | `CTAVI_KEYS` | seconds:key, ... (e.g. 5:Enter) | off (not set) | Presses keys at set times after the start, with or without focus. For scripted test runs. |
 | `CTAVI_KEYS_FILE` | a file path | off (not set) | Presses keys written to this file while the game runs (a test driver appends lines). For scripted test runs. |
 | `CTAVI_KEYS_FROM` | world | from the start of input (not set) | With world, the times in CTAVI_KEYS count from the first frame of the game world instead of from the start. |
+| `CTAVI_KEYS_UNTIL` | world | to the end of the list (not set) | With world, CTAVI_KEYS presses nothing from the first frame of the game world on: keys that only pass the start screens. |
 | `CTAVI_KNOWN_SHADERS` | a file path | not set | A saved shader cache that a developer test reads. |
 | `CTAVI_LAND_LEAVE` | a file path | off (not set) | A file listing game memory ranges whose GPU writes are never copied back, made from a CTAVI_LAND_READS census. A wrong list shows old data in the game. |
 | `CTAVI_MEMBENCH_STRICT` | 0, 1 (1 = on) | off (not set) | For the memory benchmark test only: fails the test if memory that should be let go under pressure stays held. |
@@ -2419,5 +2460,5 @@ A tree of other people's work with a little on top; the history is kept.
 
 ## License
 
-GPL-3.0-or-later, as Ctavi and foxhound. See [LICENSE](LICENSE); the one file
+GPL-3.0-or-later, as Darner and foxhound. See [LICENSE](LICENSE); the one file
 that is not covered is named in [docs/asset-policy.md](docs/asset-policy.md).
