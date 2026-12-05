@@ -2,7 +2,7 @@
 
 # Ctavi
 
-Ctavi is a rebranded fork of [Ctavi](https://github.com/tyr0nsur/Darner),
+Ctavi is a rebranded fork of [darner](https://github.com/tyr0nsur/Darner),
 itself derived from VIctory. Original licenses and contributor credits are
 preserved in [LICENSE](LICENSE) and [CREDITS.md](CREDITS.md).
 
