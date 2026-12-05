@@ -798,7 +798,8 @@ fn rumble_motors(index: usize) -> u32 {
 impl Device {
     fn new(index: usize) -> Device {
         let mut id = [0; 32];
-        id[..6].copy_from_slice(b"ctavi");
+        let prefix = b"ctavi";
+        id[..prefix.len()].copy_from_slice(prefix);
         id[31] = index as u8 + 1;
         let info = DeviceInfo {
             size: size_of::<DeviceInfo>() as u32,
@@ -819,6 +820,17 @@ impl Device {
     fn hub(&self) -> &'static Hub {
         // SAFETY: set by `Hub::new`; hubs are never freed.
         unsafe { &*self.hub }
+    }
+}
+
+#[test]
+fn device_ids_use_the_brand_prefix_and_distinct_slot_numbers() {
+    for index in 0..DEVICES {
+        let device = Device::new(index);
+        assert_eq!(&device.info.id[..5], b"ctavi");
+        assert!(device.info.id[5..31].iter().all(|byte| *byte == 0));
+        assert_eq!(device.info.id[31], index as u8 + 1);
+        assert_eq!(device.info.root_id, device.info.id);
     }
 }
 
