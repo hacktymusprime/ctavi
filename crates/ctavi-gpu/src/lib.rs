@@ -215,8 +215,9 @@ mod port;
 
 /// Whether renderer port 1 (`CTAVI_PORT_CONSTANTS`) is on, as the GPU side
 /// decides it (unset: on, except on Ampere cards). The runtime's memory side
-/// asks this, so both halves agree (xmem arranges the 32-bit heap's pages
-/// only when the port will open it).
+/// does not ask this: xmem reads the variable itself and takes unset as off
+/// (`port_on` there records why), so unset the 32-bit heap's pages are not
+/// arranged and the port places nothing.
 #[cfg(windows)]
 pub fn port_constants_on() -> bool {
     port::on()

@@ -104,7 +104,16 @@ if ($Language -and $Language.Trim()) { $env:CTAVI_MENU_LANGUAGE = $Language.Trim
 $ctaviMessages = Get-CtaviMessages (Get-CtaviLanguage -SettingsFile $menuFile)
 $menu = [ordered]@{}
 if (-not $NoMenu -and (Test-Path -LiteralPath $menuFile)) {
-    foreach ($line in Get-Content -LiteralPath $menuFile) {
+    # F1 writes UTF-8 without a BOM. Keep compatibility with older local files.
+    $settingsPath = (Get-Item -LiteralPath $menuFile).FullName
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    try {
+        $text = $utf8.GetString([IO.File]::ReadAllBytes($settingsPath))
+        $menuLines = $text.TrimStart([char]0xfeff) -split '\r\n|\n|\r'
+    } catch [Text.DecoderFallbackException] {
+        $menuLines = Get-Content -LiteralPath $menuFile
+    }
+    foreach ($line in $menuLines) {
         if ($line -match '^\s*(CTAVI_[A-Z0-9_]+)\s*=(.*)$') { $menu[$Matches[1]] = $Matches[2].Trim() }
     }
 }
@@ -152,7 +161,7 @@ $settings = @{
     # CTAVI_POOL_SMALL=auto, as play mode: small textures at 4 KiB in blocks of their own with a discrete NVIDIA
     # card (about 2.4 GB less on the card at the bench); other cards keep 64 KiB steps until tested
     CTAVI_PRELUDE_UPLOADS = '1'; CTAVI_SHOW_NEW_LATER = '1'; CTAVI_POOL_SMALL = 'auto'; CTAVI_TABLED_REREAD = '1'
-    CTAVI_QUEUE_HOST_TEXTURES = '0'
+    CTAVI_QUEUE_HOST_TEXTURES = '0'; CTAVI_TEXTURE_ROOM_PERCENT = '86'
     # Descriptor heaps' records
     CTAVI_HEAP_SYNC_FIRST = '1'; CTAVI_SYNC_IN_PLACE = '1'; CTAVI_SPANS_QUICK = '1'; CTAVI_SYNC_FINE = '1'
     CTAVI_HEAP_SYNC_AT_SUBMIT = '1'
@@ -202,10 +211,10 @@ if ($Dlss -ne 'off' -and $FgType -ne 'fsr4') {
     # NVIDIA's files: where CTAVI_STREAMLINE_DIR says, else where Get-NVIDIA-DLSS.cmd puts them, else ctavi.exe's.
     $sl = if ($env:CTAVI_STREAMLINE_DIR) { $env:CTAVI_STREAMLINE_DIR } else {
         @((Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'), (Join-Path $ctaviHome 'nvidia-sdk\Streamline\bin\x64')) |
-            Where-Object { Test-Path (Join-Path $_ 'sl.interposer.dll') } | Select-Object -First 1
+            Where-Object { Test-Path -LiteralPath (Join-Path $_ 'sl.interposer.dll') } | Select-Object -First 1
     }
     if (-not $sl) { $sl = Join-Path $repo 'nvidia-sdk\Streamline\bin\x64' }
-    if (Test-Path (Join-Path $sl 'sl.interposer.dll')) {
+    if (Test-Path -LiteralPath (Join-Path $sl 'sl.interposer.dll')) {
         # Absolute: the title is started from the repository's folder, where a relative path is not found.
         $sl = (Resolve-Path -LiteralPath $sl).ProviderPath
         $settings.CTAVI_DLSS = '1'; $settings.CTAVI_DLSS_MODE = $Dlss; $settings.CTAVI_STREAMLINE_DIR = $sl
@@ -227,7 +236,7 @@ if ($Dlss -ne 'off' -and $FgType -ne 'fsr4') {
 # AMD's FidelityFX DLLs: where CTAVI_FIDELITYFX_DIR says, else where Get-AMD-FSR.cmd puts them, else ctavi.exe's.
 $fx = if ($env:CTAVI_FIDELITYFX_DIR) { $env:CTAVI_FIDELITYFX_DIR } else {
     @((Join-Path $repo 'amd-sdk\FidelityFX\bin'), (Join-Path $ctaviHome 'amd-fidelityfx')) |
-        Where-Object { Test-Path (Join-Path $_ 'amd_fidelityfx_framegeneration_dx12.dll') } | Select-Object -First 1
+        Where-Object { Test-Path -LiteralPath (Join-Path $_ 'amd_fidelityfx_framegeneration_dx12.dll') } | Select-Object -First 1
 }
 if (-not $fx) { $fx = Join-Path $repo 'amd-sdk\FidelityFX\bin' }
 if (Test-Path -LiteralPath $fx) { $fx = (Resolve-Path -LiteralPath $fx).ProviderPath }
@@ -238,7 +247,7 @@ if (Test-Path -LiteralPath $fx) { $fx = (Resolve-Path -LiteralPath $fx).Provider
 if ($FgType -eq 'fsr4') {
     $settings.CTAVI_PC_FSR = '1'; $settings.CTAVI_FIDELITYFX_DIR = $fx
     $settings.CTAVI_DLSS_MODE = if ($Dlss -eq 'off') { 'quality' } else { $Dlss }
-    if (-not (Test-Path (Join-Path $fx 'amd_fidelityfx_upscaler_dx12.dll'))) {
+    if (-not (Test-Path -LiteralPath (Join-Path $fx 'amd_fidelityfx_upscaler_dx12.dll'))) {
         Write-Host ((Get-CtaviText 'launcher.sdk.fsr_missing') -f $fx)
         Write-Host (Get-CtaviText 'launcher.sdk.fsr_fetch')
     }
@@ -251,13 +260,13 @@ if ($FgType -ne 'dlss' -and ($FrameGen -or ($FrameGenReady -and -not $NoFrameGen
     # its first 30 s, and in this window) says what runs and why not. Without DLSS it stays off, on either
     # console: it needs DLSS for the upscaling.
     $settings.CTAVI_FSR_FRAMEGEN = if ($FgType -eq 'fsr4') { '4' } else { '1' }; $settings.CTAVI_FIDELITYFX_DIR = $fx
-    if (-not (Test-Path (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll'))) {
+    if (-not (Test-Path -LiteralPath (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll'))) {
         Write-Host ((Get-CtaviText 'launcher.sdk.fsr3_missing') -f $fx)
         Write-Host (Get-CtaviText 'launcher.sdk.fsr3_fetch')
     }
     if ($FgType -in 'fsr', 'fsr4') { $settings.Remove('CTAVI_FRAMEGEN') }
     if (-not $settings.CTAVI_FRAMEGEN_X) { $settings.CTAVI_FRAMEGEN_X = if ($FrameGen) { [string]$timesWanted } else { '0' } }
-    if (-not $settings.CTAVI_TEXTURE_ROOM_PERCENT) {
+    if (-not $settings.CTAVI_FRAMEGEN_ROOM_RESERVE) {
         $settings.CTAVI_TEXTURE_ROOM_PERCENT = if ($FrameGen) { '80' } else { '86' }
         $settings.CTAVI_FRAMEGEN_ROOM_RESERVE = '1'
     }
@@ -273,6 +282,7 @@ if ($env:CTAVI_PRELOAD_JOBS) { $settings.CTAVI_PRELOAD_JOBS = $env:CTAVI_PRELOAD
 $asked = @{}   # switches the F1 menu or -More set: play mode's defaults never replace them
 foreach ($k in $menu.Keys) {
     if ($k -like 'CTAVI_MENU_*') { continue }
+    if ($k -eq 'CTAVI_FRAMEGEN_X' -and $menu.Contains('CTAVI_MENU_FRAMEGEN')) { continue }
     $asked[$k] = $true
     if ($k -eq 'CTAVI_TEXTURE_ROOM_PERCENT') { $settings.Remove('CTAVI_FRAMEGEN_ROOM_RESERVE') }
     if ($menu[$k]) { $settings[$k] = $menu[$k] } else { $settings.Remove($k) }
@@ -375,17 +385,17 @@ $settings.CTAVI_MENU_ARGS = "-Exe `$env:CTAVI_MENU_EXE -Build $Build$(if ($Frame
     $(if ($Splash) { " -Splash '$($Splash -replace "'", "''")'" }) + $(if ($NoPreloadWindow) { ' -NoPreloadWindow' })
 
 $ctavi = Join-Path $repo "target\$Build\ctavi.exe"
-if (-not (Test-Path $ctavi)) {
+if (-not (Test-Path -LiteralPath $ctavi -PathType Leaf)) {
     # Not built yet: built here, once.
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Write-Host ((Get-CtaviText 'launcher.build.rust_missing') -f $ctavi); exit 1 }
     Write-Host (Get-CtaviText 'launcher.build.building')
-    Push-Location $repo
+    Push-Location -LiteralPath $repo
     try {
         if ($Build -eq 'diag') { cargo build --locked --profile diag -p ctavi --features diagnostics }
         elseif ($Build -eq 'fast') { cargo build --locked --profile fast -p ctavi }
         else { cargo build --release --locked -p ctavi }
     } finally { Pop-Location }
-    if (-not (Test-Path $ctavi)) { Write-Host ((Get-CtaviText 'launcher.build.output_missing') -f $ctavi); exit 1 }
+    if (-not (Test-Path -LiteralPath $ctavi -PathType Leaf)) { Write-Host ((Get-CtaviText 'launcher.build.output_missing') -f $ctavi); exit 1 }
 }
 if ($Build -eq 'fast') {
     # Said at every start, so a frame rate or a report from this build is not taken for a release build's.
@@ -458,11 +468,11 @@ foreach ($k in 'CTAVI_BVH_MISS', 'CTAVI_NAN_SCRUB', 'CTAVI_SAMPLED_MARKS') { if 
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 
 $logs = Join-Path $homeDir 'logs'; New-Item -ItemType Directory -Force $logs | Out-Null
-$log = Join-Path $logs ('ctavi-nvidia-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
+$log = Join-Path $logs ('ctavi-nvidia-{0:yyyyMMdd-HHmmss}-{1}.log' -f (Get-Date), $PID)
 $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false)); $writer.AutoFlush = $true
 $writer.WriteLine("# console=$console build=$Build preload=$preload warm-used=$WarmUsed switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
 Write-Host "Log: $log"
-Push-Location $repo   # ctavi.toml is read from here
+Push-Location -LiteralPath $repo   # ctavi.toml is read from here
 try {
     if ($clearShaders) {
         & $ctavi clear-shaders 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine("# clear-shaders: $line"); $line }

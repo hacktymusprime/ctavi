@@ -1059,6 +1059,10 @@ pub(crate) fn park_target_with(budget: u64, limit_mb: Option<u64>, given_mb: Opt
 /// The card's use (DXGI's figure) over which no texture block is made on it
 /// with [`park_on`] ([`park_target_of`]; `CTAVI_TEX_PARK_CARD_MB` sets it).
 pub(crate) fn park_card_target() -> u64 {
+    park_card_target_with_buffers(0)
+}
+
+fn park_card_target_with_buffers(buffer_room: u64) -> u64 {
     static SET: std::sync::OnceLock<(Option<u64>, Option<u64>, u64)> = std::sync::OnceLock::new();
     let &(limit, given, percent) = SET.get_or_init(|| {
         let mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|mb| *mb > 0);
@@ -1080,11 +1084,20 @@ pub(crate) fn park_card_target() -> u64 {
     let less = if PARK_LESS_SETTLED.load(Ordering::Relaxed) { 0 } else { PARK_LESS.load(Ordering::Relaxed) };
     let budget = CARD_BUDGET.load(Ordering::Relaxed);
     let target = park_target_with(budget, limit, given, percent);
-    if given.is_some() {
-        return park_target_less_kept(target, less);
-    }
     let budget = limit.map_or(budget, |mb| if budget == 0 { mb << 20 } else { budget.min(mb << 20) });
-    park_target_less_on(budget, target, less)
+    park_target_after_reserves(budget, target, less, buffer_room, given.is_some())
+}
+
+fn park_target_after_reserves(budget: u64, target: u64, loading_room: u64, buffer_room: u64, explicit: bool) -> u64 {
+    let loading_target = if explicit {
+        park_target_less_kept(target, loading_room)
+    } else {
+        park_target_less_on(budget, target, loading_room)
+    };
+    // The loading reserve already includes the copies of title buffers.
+    // Enforce both limits against the original target so they share that
+    // room. Once the loading reserve settles, the buffer limit still holds.
+    loading_target.min(park_target_less_kept(target, buffer_room))
 }
 
 /// Cards of this budget and more ([`park_target_less_on`]): 16 GB ones (about 14.6 to 15.2
@@ -1227,13 +1240,9 @@ pub(crate) fn park_card_room(room: bool, memory: Option<[u64; 4]>) {
         PC_SHARED[0].store(shared_budget, Ordering::Relaxed);
         PC_SHARED[1].store(shared_used, Ordering::Relaxed);
     }
-    // Less the room kept for card copies of title buffers not made yet, as the queue's own
-    // rule counts it (`resource::queue_use`): the park counted none, so textures filled the
-    // card to the line and every copy made after that was turned down. With the line at 80 %
-    // (frame generation on) 798 MB of copies had their second side in the PC's memory, the
-    // card's time went from 38 to 113 ms a frame and the game from 14.8 to 6.7 fps (runs
-    // f-base and f-room80, 2026-12-01).
-    let target = park_target_less_kept(park_card_target(), crate::shadow::card_room_kept());
+    // Also protect future buffer copies, which became much slower when
+    // they were refused and stayed in PC memory (f-base and f-room80).
+    let target = park_card_target_with_buffers(crate::shadow::card_room_kept());
     CARD_ROOM.store(card_may_grow(room, memory, target), Ordering::Relaxed);
     CARD_HEADROOM.store(card_headroom(room, memory, target), Ordering::Relaxed);
     CARD_OVER.store(card_over(memory, target), Ordering::Relaxed);
@@ -4284,6 +4293,30 @@ mod tests {
         assert!(!park_less_settled(2 * gb, 3 * gb, 2 * gb));
         assert!(park_less_settled(2 * gb, 4 * gb, 2 * gb));
         assert!(!park_less_settled(2 * gb, 9 * gb, 0));
+    }
+
+    #[test]
+    fn the_loading_reserve_shares_its_room_with_the_buffer_reserve() {
+        const MIB: u64 = 1 << 20;
+        let budget = 4640 * MIB;
+        let target = 3711 * MIB;
+        let loading = 2300 * MIB;
+        let buffers = 835 * MIB;
+        let startup = park_target_after_reserves(budget, target, loading, buffers, false);
+        assert_eq!(startup, 1411 * MIB);
+        assert!(card_may_grow(true, Some([budget, 1153 * MIB, 0, 0]), startup));
+        assert_eq!(park_target_after_reserves(budget, target, 0, buffers, false), target - buffers);
+        assert_eq!(park_target_after_reserves(budget, target, loading, 0, false), startup);
+        assert_eq!(park_target_after_reserves(budget, target, loading, buffers, true), startup);
+
+        let big_budget = 15 * 1024 * MIB;
+        let big_target = big_budget * 80 / 100;
+        let with_loading = park_target_less_on(big_budget, big_target, loading);
+        let with_buffers = park_target_less_kept(big_target, buffers);
+        assert_eq!(
+            park_target_after_reserves(big_budget, big_target, loading, buffers, false),
+            with_loading.min(with_buffers),
+        );
     }
 
     #[test]

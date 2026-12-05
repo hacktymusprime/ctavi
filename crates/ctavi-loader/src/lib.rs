@@ -21,6 +21,8 @@
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
 
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 #[cfg(windows)]
 pub mod callhook;
 #[cfg(windows)]
@@ -49,13 +51,19 @@ mod sampler;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stacks;
 #[cfg(windows)]
+pub mod ps5_rumble;
+#[cfg(windows)]
 mod threads;
 #[cfg(windows)]
 mod thunks;
 #[cfg(windows)]
 mod tls;
 #[cfg(windows)]
+pub mod vehicle_notch;
+#[cfg(windows)]
 pub mod write_sites;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod vi_patch;
 #[cfg(windows)]
 mod windows;
 

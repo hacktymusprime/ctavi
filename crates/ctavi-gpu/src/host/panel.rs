@@ -2208,7 +2208,11 @@ mod tests {
             assert_eq!(long.pixel(mark + 3, y), theme::CYAN, "past the mark at {pct}%");
             let (cut, _) = draw(&bar(part(99_000)));
             let top = y + 1 - m.graph;
-            assert!((x1 - m.pad.min(30)..x1).any(|x| (top..top + m.graph / 2).any(|y| cut.pixel(x, y) == theme::CORAL)), "no warning at {pct}%");
+            // Under Wine the name is drawn in a face standing in for Consolas
+            // ([`super::font`]), whose small bold letters may cover no pixel
+            // fully: there a pixel close to the warning colour is enough.
+            let warned = |(r, g, b): Rgb| (r, g, b) == theme::CORAL || (crate::resource::on_wine() && r >= 0xE0 && g < 0x80 && b < 0xA0);
+            assert!((x1 - m.pad.min(30)..x1).any(|x| (top..top + m.graph / 2).any(|y| warned(cut.pixel(x, y)))), "no warning at {pct}%");
         }
     }
 

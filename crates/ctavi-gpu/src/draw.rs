@@ -167,6 +167,20 @@ pub(crate) struct VertexView {
     stride: u32,
 }
 
+/// The native output's size from `CTAVI_NATIVE_OUTPUT` (`<width>x<height>`,
+/// set by the runner with `CTAVI_NATIVE_1440P`), 2560x1440 when it is not
+/// set or not a size.
+#[cfg(any(windows, test))]
+fn native_output_size(value: Option<&str>) -> (f32, f32) {
+    value
+        .and_then(|v| {
+            let (w, h) = v.trim().split_once(['x', 'X'])?;
+            let (w, h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
+            (w > 0 && h > 0).then_some((w as f32, h as f32))
+        })
+        .unwrap_or((2560.0, 1440.0))
+}
+
 #[cfg(any(windows, test))]
 fn rectangle_vertex_bounds(v: VertexView, count: u32, first: u32) -> Option<(u64, u64, u32)> {
     let stride = u64::from(v.stride);
@@ -7279,9 +7293,10 @@ impl State {
     /// it patches the image for it): the frontend's last triangle is drawn
     /// in output pixels, but some screens project it against the legacy
     /// 3840x2160 canvas; for that draw the viewport is the canvas, so that
-    /// the projection lands on the 2560x1440 target. The scissor and target
-    /// stay 1440p. From DexNom's fork (`State::native_frontend_viewport`,
-    /// GPL-3.0-or-later).
+    /// the projection lands on the output-sized target (2560x1440, or the
+    /// output the runner names in `CTAVI_NATIVE_OUTPUT`, 3440x1440 on a
+    /// 21:9 monitor). The scissor and target stay the output's. From
+    /// DexNom's fork (`State::native_frontend_viewport`, GPL-3.0-or-later).
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ENABLED.get_or_init(|| std::env::var("CTAVI_NATIVE_1440P").as_deref() == Ok("1"))
@@ -7292,7 +7307,10 @@ impl State {
         let [viewport] = self.viewports.as_slice() else {
             return None;
         };
-        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 2560.0, 1440.0) {
+        static OUTPUT: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
+        let &(width, height) =
+            OUTPUT.get_or_init(|| native_output_size(std::env::var("CTAVI_NATIVE_OUTPUT").ok().as_deref()));
+        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, width, height) {
             return None;
         }
         let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
@@ -9532,6 +9550,19 @@ mod tests {
             ..view
         };
         assert_eq!(rectangle_vertex_bounds(wide, 3, 0), None);
+    }
+
+    /// The frontend's legacy-canvas viewport is looked for at the native
+    /// output's size: 2560x1440 unless the runner names another.
+    #[test]
+    fn the_frontend_viewport_follows_the_native_output() {
+        use super::native_output_size;
+        assert_eq!(native_output_size(None), (2560.0, 1440.0));
+        assert_eq!(native_output_size(Some("3440x1440")), (3440.0, 1440.0));
+        assert_eq!(native_output_size(Some(" 5120X1440 ")), (5120.0, 1440.0));
+        for bad in ["", "3440", "x1440", "0x1440", "3440x-1", "wide"] {
+            assert_eq!(native_output_size(Some(bad)), (2560.0, 1440.0), "{bad:?}");
+        }
     }
 
     #[cfg(windows)]

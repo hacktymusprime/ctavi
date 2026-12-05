@@ -58,7 +58,18 @@ pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
 
 #[cfg(test)]
 mod tests {
-    use super::sources;
+    use super::{only_hashes, sources};
+
+    #[test]
+    fn an_empty_only_list_names_no_hashes() {
+        assert_eq!(only_hashes(None), None);
+        assert_eq!(only_hashes(Some("")), None);
+        assert_eq!(only_hashes(Some(" , ")), None);
+        assert_eq!(
+            only_hashes(Some(" ABC, def ")),
+            Some(vec!["abc".to_owned(), "def".to_owned()])
+        );
+    }
 
     #[test]
     fn embedded_containers_keep_runtime_hashes() {
@@ -95,6 +106,16 @@ struct Totals {
     files_with_shaders: usize,
 }
 
+fn only_hashes(value: Option<&str>) -> Option<Vec<String>> {
+    let hashes: Vec<String> = value
+        .unwrap_or_default()
+        .split(',')
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .collect();
+    (!hashes.is_empty()).then_some(hashes)
+}
+
 pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
     let save = std::env::var_os("CTAVI_SHADER_SAVE").map(PathBuf::from);
     // Saved shaders are game-derived (rule #1).
@@ -106,9 +127,7 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
     // `CTAVI_SHADER_ONLY=<hash>,<hash>`: only the containers with these hashes (the 16
     // digits a run's log names a shader by); `CTAVI_SHADER_SAVE=<folder>`: each one's
     // bytes written there as `<hash>.bin`.
-    let only: Option<Vec<String>> = std::env::var("CTAVI_SHADER_ONLY")
-        .ok()
-        .map(|v| v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect());
+    let only = only_hashes(std::env::var("CTAVI_SHADER_ONLY").ok().as_deref());
     for root in &paths {
         for entry in walkdir::WalkDir::new(root)
             .into_iter()

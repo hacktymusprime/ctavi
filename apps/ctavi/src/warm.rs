@@ -406,7 +406,7 @@ fn library_folder(pipelines: &Path, shared_dir: Option<std::ffi::OsString>) -> P
 
 /// `CTAVI_WARM_SHARED=1`: `warm --used` stores what it makes in the host pipeline library
 /// (`host-pipelines.bin`) and marks it done without the program's path (default: off).
-fn shared_on() -> bool {
+pub(crate) fn shared_on() -> bool {
     std::env::var_os("CTAVI_WARM_SHARED").is_some_and(|v| v == "1")
 }
 
@@ -889,11 +889,12 @@ mod tests {
             out.write_all(&[b'x'; 96 * 1024]).unwrap();
             out.write_all(b"diagnostic\xff\x1b\n").unwrap();
             out.flush().unwrap();
-            println!("at 42");
+            // Serial libtest leaves its status line open, so start each "at" record on a new line.
+            println!("\nat 42");
             println!("made 42 0.25 0");
             std::io::stdout().flush().unwrap();
         } else if mode == "active" {
-            println!("at 42");
+            println!("\nat 42");
             std::io::stdout().flush().unwrap();
         } else if mode == "watchdog" {
             thread::sleep(Duration::from_secs(12));

@@ -1392,6 +1392,10 @@ mod tests {
         use crate::indirect::tests::WarpHarness;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC};
 
+        if crate::resource::on_wine() {
+            eprintln!("skipping: Wine has no WARP adapter");
+            return;
+        }
         let mut gpu = WarpHarness::new().expect("a D3D12 WARP adapter");
         let pass = make_neutral(&gpu.device).unwrap();
         let (initial, initial_bytes, _) = gpu.shared_buffer(256);

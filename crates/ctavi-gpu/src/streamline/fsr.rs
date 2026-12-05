@@ -306,6 +306,12 @@ struct Ffx {
 }
 
 static FFX: OnceLock<Ffx> = OnceLock::new();
+
+struct DeferredLoad {
+    dir: PathBuf,
+    attempt: OnceLock<()>,
+}
+static DEFERRED: OnceLock<DeferredLoad> = OnceLock::new();
 /// Our swap chain is FidelityFX's frame interpolation swap chain.
 static SWAP_CHAIN: AtomicBool = AtomicBool::new(false);
 static ML_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -401,6 +407,18 @@ pub(crate) fn dir_from_env() -> PathBuf {
             .and_then(|exe| exe.parent().map(|d| d.join("fidelityfx")))
             .unwrap_or_else(|| PathBuf::from("fidelityfx")),
     }
+}
+
+/// Keeps the optional AUTO fallback available for swap-chain creation.
+pub(crate) fn defer(dir: &Path) {
+    if dir.join(LOADER).is_file() && dir.join(FRAMEGEN).is_file() {
+        let _ = DEFERRED.set(DeferredLoad { dir: dir.to_path_buf(), attempt: OnceLock::new() });
+    }
+}
+
+/// Whether the SDK is loaded or the deferred AUTO fallback can still load it.
+pub(crate) fn may_load() -> bool {
+    DEFERRED.get().is_some_and(|deferred| deferred.attempt.get().is_none()) || loaded()
 }
 
 /// Loads AMD's DLLs from `dir` (signatures checked first); whether they are in.
@@ -510,11 +528,10 @@ fn provider_of(query: Query, context: &mut Context) -> Option<(u64, String)> {
     Some((asked.id, unsafe { CStr::from_ptr(asked.name) }.to_string_lossy().into_owned()))
 }
 
-/// Whether the title's upscalings are to be noted for us: the DLLs are in,
-/// DLSS Frame Generation does not have the presents, and the upscaling FSR 3
-/// needs is there ([`dlss_missing`]).
+/// Keep the upscale inputs while FSR can take the presents, including inputs
+/// recorded before the first present creates the deferred FSR swap chain.
 pub(crate) fn noting() -> bool {
-    FFX.get().is_some() && !super::FG_READY.load(Acquire) && !dlss_missing()
+    may_load() && !super::FG_READY.load(Acquire) && !dlss_missing()
 }
 
 /// FSR 3 frame generation (not FSR 4, which has AMD's own upscaler) with DLSS
@@ -550,7 +567,9 @@ pub(crate) fn swap_chain(
     desc: &DXGI_SWAP_CHAIN_DESC1,
 ) -> Option<IDXGISwapChain3> {
     HDR_REFUSED.store(false, Relaxed);
-    let ffx = FFX.get()?;
+    if !may_load() {
+        return None;
+    }
     if super::FG_READY.load(Acquire) {
         tracing::info!("FSR 3 frame generation stays off: DLSS Frame Generation runs on this card");
         return None;
@@ -559,6 +578,10 @@ pub(crate) fn swap_chain(
         tracing::warn!("FSR 3 frame generation stays off: DLSS did not start on this PC (it needs DLSS upscaling)");
         return None;
     }
+    if !loaded() && let Some(deferred) = DEFERRED.get() {
+        deferred.attempt.get_or_init(|| { init(&deferred.dir); });
+    }
+    let ffx = FFX.get()?;
     let ml = if ml_requested() {
         let selected = ffx.query.and_then(|query| {
             Some(MlProviders {

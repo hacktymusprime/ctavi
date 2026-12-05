@@ -40,7 +40,13 @@ The GPU still consumes submission-owned snapshots. No file mapping is
 imported into D3D12, and single-sided buffers keep their existing storage.
 This option needs `CTAVI_SEND_OWN=1` and the upload checker disabled; other
 configurations keep the existing allocation path. A failed file allocation
-warns once and falls back to ordinary private memory.
+warns once and falls back to ordinary private memory. So does a file that
+would leave less than 4 GiB free on its drive: the files grow all through a
+session (to about 3.3 GB in one), and on a drive that is almost full they
+would otherwise take the space the pipeline library's saves and the log need. So does a file that
+would leave less than 4 GiB free on its drive: the files grow all through a
+session (to about 3.3 GB in one), and on a drive that is almost full they
+would otherwise take the space the pipeline library's saves and the log need.
 
 This can reduce private commit used by CPU mirrors without changing the
 system page-file settings. It does not reduce all of the layer's memory

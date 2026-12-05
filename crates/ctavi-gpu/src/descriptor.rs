@@ -3808,6 +3808,7 @@ mod tests {
         };
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
         let page = crate::watch::PAGE;
+        // SAFETY: a fresh write-watched allocation, freed at the end.
         let memory = unsafe {
             VirtualAlloc(std::ptr::null(), 2 * page, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
         };

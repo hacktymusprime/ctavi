@@ -832,7 +832,7 @@ Save-State $state
 # While it runs: the window, and the title's threads on the fast cores
 # ---------------------------------------------------------------------------------------------------------------
 $sync = [hashtable]::Synchronized(@{ Stop = $false; Notes = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
-    PreloadExit = $null; MinCommitMB = $null; PeakGameMB = 0 })
+    PreloadExit = $null; MinCommitMB = $null; PeakGameMB = 0; Began = $null })
 $pin = if ($Cores -eq 'pcores' -and $rig.Hybrid) { $rig.FastIds } else { $null }
 # (Not $watch: names are not case-sensitive, and -Watch is the script's switch; assigned to it, this
 # script block became the word False.)
@@ -841,11 +841,11 @@ $watchScript = {
     $seen = @{}
     $tick = 0
     while (-not $Sync.Stop) {
+        $started = $Sync.Began
+        if ($null -eq $started) { Start-Sleep -Milliseconds 100; continue }
         $gameMB = 0; $games = 0
         foreach ($p in @(Get-Process ctavi -ErrorAction SilentlyContinue)) {
-            $path = $null
-            try { $path = $p.Path } catch { }
-            if ($path -ne $RunnerPath) { continue }
+            try { if ($p.Path -ne $RunnerPath -or $p.StartTime -lt $started) { continue } } catch { continue }
             $st = $seen[$p.Id]
             if (-not $st) {
                 $cmd = [string](Get-CimInstance Win32_Process -Filter "ProcessId=$($p.Id)" -ErrorAction SilentlyContinue).CommandLine
@@ -905,7 +905,6 @@ $handle = $ps.BeginInvoke()
 # ---------------------------------------------------------------------------------------------------------------
 # The run
 # ---------------------------------------------------------------------------------------------------------------
-$began = Get-Date
 $preloadOk = $false
 if ($Watch) {
     $watcher = Join-Path $PSScriptRoot 'watch-rig.ps1'
@@ -916,14 +915,16 @@ if ($Watch) {
 }
 Write-Host ''
 Write-Host 'Starting. F1 in the game: settings; F3: the stats panel.' -ForegroundColor Cyan
+$began = Get-Date
+$sync.Began = $began
 & $runner @playArgs 2>&1 | ForEach-Object {
     $line = "$_"
     if ($line -match '^Shaders preloaded in') { $preloadOk = $true }
     $line
 }
 $code = $LASTEXITCODE
-# A restart from the F1 menu (or the first start's warm-up) is a new ctavi.exe: wait for it as well.
-while (@(Get-Process ctavi -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -eq $runner } catch { $false } }).Count) { Start-Sleep -Seconds 2 }
+# Wait for this launch's F1 and warm-up restarts without attaching to older runs.
+while (@(Get-Process ctavi -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -eq $runner -and $_.StartTime -ge $began } catch { $false } }).Count) { Start-Sleep -Seconds 2 }
 $sync.Stop = $true
 [void]$ps.EndInvoke($handle)
 # The watcher runs in a runspace of its own; an error there would otherwise go unseen.
@@ -954,7 +955,7 @@ $extra = @{ Variant = $variant; CommitStartGB = $rig.CommitFreeGB; CommitLimitGB
 if ($null -ne $sync.MinCommitMB) {
     Write-Host ("  memory: {0:N1} GB of commit free at the start, {1:N1} GB at the least; the game held up to {2:N1} GB" -f $rig.CommitFreeGB, ($sync.MinCommitMB / 1024), ($sync.PeakGameMB / 1024))
 }
-$logs = @(Get-ChildItem (Join-Path $vhome 'logs') -Filter 'ctavi-play-*.log' -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $began } | Sort-Object LastWriteTime)
+$logs = @(Get-ChildItem (Join-Path $vhome 'logs') -Filter 'ctavi-play-*.log' -ErrorAction SilentlyContinue | Where-Object { $_.CreationTime -ge $began } | Sort-Object LastWriteTime)
 foreach ($l in $logs) {
     $s = Get-RunSummary $l.FullName
     Show-RunSummary $s
@@ -962,3 +963,6 @@ foreach ($l in $logs) {
 }
 if ($logs.Count) { Write-Host ''; Write-Host "Runs so far: $runsFile (-Compare compares them by settings)" }
 else { Write-Host "ctavi.exe ended (code $code) without a new log in $(Join-Path $vhome 'logs')." }
+
+# Pass the runner result to callers after the run summary.
+exit $code

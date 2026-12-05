@@ -814,6 +814,9 @@ fn main() -> Result<()> {
             play::explain_preload();
             // CTAVI_PRELOAD_CONTROLS=1: the window's limit and pause arrive on stdin.
             preload_gate::start();
+            // The whole title, as the window preloads it: none given (the configured folders), or
+            // each one the title's folder. A subfolder or a file is part of it: not recorded below.
+            let whole_title = paths.iter().all(|p| play::is_title_folder(p));
             translate::precompile(paths, jobs)?;
             let recorded = warm::used_pipelines_recorded()?;
             let used = preload_used(used, all, recorded);
@@ -828,7 +831,16 @@ fn main() -> Result<()> {
                 }
             );
             warm::run(jobs, None, false, used, None)?;
-            warm::into_library(jobs)
+            warm::into_library(jobs)?;
+            // Every known pipeline made, for the whole title: what the first start's preload
+            // window runs, so recorded the same way (the next start of this ctavi.exe does not
+            // preload again).
+            // CTAVI_WARM_SHARED: here in the environment only (the window's child gets it from the
+            // start's settings, which `prepare` puts there), so given, not read again.
+            if !used && whole_title {
+                play::record_preload(warm::shared_on());
+            }
+            Ok(())
         }
         #[cfg(windows)]
         Command::ClearShaders => play::clear_shaders(),
@@ -994,16 +1006,13 @@ fn show_config() -> Result<()> {
     println!("game_dir    : {}", status(&cfg.game_dir));
     println!("cache_dir   : {}", cfg.cache_dir.display());
     println!("data_dir    : {}", cfg.data_dir.display());
+    if let Some(pages) = &cfg.physical_pages_dir {
+        println!("physical_pages_dir : {}", pages.display());
+    }
     for t in &cfg.test_titles {
         println!("test_title  : {}", status(&Some(t.clone())));
     }
-    report_policy_violations(
-        cfg.game_dir
-            .iter()
-            .chain(&cfg.test_titles)
-            .chain([&cfg.cache_dir, &cfg.data_dir]),
-        |line| println!("{line}"),
-    )
+    report_policy_violations(cfg.configured_paths(), |line| println!("{line}"))
 }
 
 fn report_policy_violations<P: AsRef<Path>>(
@@ -1157,10 +1166,34 @@ mod tests {
         assert!(lines.is_empty());
     }
 
+    #[test]
+    fn config_policy_checks_physical_pages_dir() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let outside = std::env::temp_dir().join("ctavi-config-policy-outside");
+        let cfg = ctavi_core::Config {
+            game_dir: None,
+            physical_pages_dir: Some(root.join("pages")),
+            cache_dir: outside.join("cache"),
+            data_dir: outside.join("data"),
+            test_titles: Vec::new(),
+            source: None,
+        };
+        let mut lines = Vec::new();
+        let error = super::report_policy_violations(cfg.configured_paths(), |line| {
+            lines.push(line.to_owned());
+        })
+        .unwrap_err();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(error.to_string().contains('1'), "{error}");
+    }
+
     /// Real Windows is not Wine, so the Direct3D 12 check still runs here.
+    /// Under Wine, ntdll has the export the check looks for.
     #[test]
     fn windows_is_not_wine() {
-        assert!(!super::on_wine());
+        let ntdll = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\ntdll.dll");
+        let wine = std::fs::read(ntdll).is_ok_and(|bytes| bytes.windows(16).any(|name| name == b"wine_get_version"));
+        assert_eq!(super::on_wine(), wine);
     }
 
     /// A D3D12Core.dll's VS_FIXEDFILEINFO: signature, structure version, then
@@ -1219,7 +1252,9 @@ mod tests {
         // no version resource do not.
         let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
         let own = std::fs::read(system.join("d3d12.dll")).unwrap();
-        assert_eq!(super::windows_d3d12_version(&own).map(|v| v[0]), Some(10));
+        // Under Wine, System32's d3d12.dll is vkd3d-proton's, not Windows' own.
+        let windows_own = if super::on_wine() { None } else { Some(10) };
+        assert_eq!(super::windows_d3d12_version(&own).map(|v| v[0]), windows_own);
         let fixed = |v: [u32; 4]| -> Vec<u8> {
             let mut b = vec![0u8; 40];
             for w in [0xFEEF_04BD_u32, 0x0001_0000, (v[0] << 16) | v[1], (v[2] << 16) | v[3]] {

@@ -1356,6 +1356,12 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_kept_blob_past_the_link_limit_is_copied() {
+        // Under Wine the temp folder is on a Linux file system, whose link
+        // limit is not NTFS's 1024, so the limit cannot be reached here.
+        if crate::modules::xmem::on_wine() {
+            eprintln!("skipping: the temp folder is not on NTFS under Wine");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let links = tempfile::tempdir().unwrap();
         let root = dir.path();

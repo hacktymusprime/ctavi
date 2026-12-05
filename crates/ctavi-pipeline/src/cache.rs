@@ -16,11 +16,18 @@ pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
     pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        Self::from_parts(converter, &[input])
+    }
+
+    /// Hashes the input parts in order as if they were concatenated.
+    pub fn from_parts(converter: &dyn Converter, parts: &[&[u8]]) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(converter.id().as_bytes());
         h.update(&[0]);
         h.update(&converter.version().to_le_bytes());
-        h.update(input);
+        for part in parts {
+            h.update(part);
+        }
         CacheKey(h.finalize())
     }
 
@@ -157,8 +164,10 @@ impl Cache {
     /// Removes the entries not used for `max_age`, and returns how many
     /// were kept and removed. Hits mark an entry used ([`touch`]) only since
     /// [`TOUCHED_SINCE`] was made, so nothing goes before that is `max_age`
-    /// old. An entry whose age is not known, a staging file, and one that
-    /// cannot be removed are kept.
+    /// old. An entry whose age is not known, and one that cannot be removed,
+    /// are kept. A staging file (`.tmp-*`) goes by its age too: the shortest
+    /// `max_age` in use is a day, and a write takes far less, so one that old
+    /// was left by a run that stopped before its rename.
     pub fn prune(&self, max_age: Duration) -> (u64, u64) {
         let (mut kept, mut pruned) = (0, 0);
         let since = self.root.join(TOUCHED_SINCE);
@@ -185,8 +194,7 @@ impl Cache {
                 .flatten()
                 .flatten()
             {
-                let staging = entry.file_name().to_string_lossy().starts_with(".tmp-");
-                let old = !staging && ready && age(&entry.path()).is_some_and(|a| a > max_age);
+                let old = ready && age(&entry.path()).is_some_and(|a| a > max_age);
                 if old && std::fs::remove_file(entry.path()).is_ok() {
                     pruned += 1;
                 } else {
@@ -605,6 +613,8 @@ mod tests {
         let entry = cache.get_or_convert(&conv, b"old").unwrap();
         let staging = entry.with_file_name(".tmp-1-0");
         std::fs::write(&staging, b"").unwrap();
+        let writing = entry.with_file_name(".tmp-2-0");
+        std::fs::write(&writing, b"").unwrap();
         let hour = Duration::from_secs(3600);
         let past = SystemTime::now() - 2 * hour;
         for path in [&entry, &staging] {
@@ -615,7 +625,7 @@ mod tests {
                 .set_modified(past)
                 .unwrap();
         }
-        assert_eq!(cache.prune(hour), (2, 0), "hits not marked for an hour yet");
+        assert_eq!(cache.prune(hour), (3, 0), "hits not marked for an hour yet");
         let since = tmp.path().join(TOUCHED_SINCE);
         File::options()
             .write(true)
@@ -623,8 +633,9 @@ mod tests {
             .unwrap()
             .set_modified(past)
             .unwrap();
-        assert_eq!(cache.prune(hour), (1, 1));
-        assert!(!entry.exists() && staging.exists());
+        assert_eq!(cache.prune(hour), (1, 2));
+        assert!(!entry.exists() && !staging.exists(), "a staging file left behind goes too");
+        assert!(writing.exists(), "a fresh staging file, maybe still being written, stays");
     }
 
     #[test]

@@ -540,7 +540,14 @@ pub fn init(asked: &Asked) -> Available {
             "FSR 3 frame generation stays off: it needs DLSS for the upscaling, which is off, or this card or these files do not give; without it the title stops at the start"
         );
     }
-    let fsr_framegen = asked.fsr_framegen && available.dlss && fsr::init(&asked.fidelityfx_dir);
+    let fsr_requested = asked.fsr_framegen && available.dlss;
+    // AUTO can wait until swap-chain creation to load its FSR 3 fallback
+    // when Streamline reports that DLSS Frame Generation is supported.
+    let defer_fsr = fsr_requested && available.framegen && !fsr::ml_requested();
+    if defer_fsr {
+        fsr::defer(&asked.fidelityfx_dir);
+    }
+    let fsr_framegen = fsr_requested && !defer_fsr && fsr::init(&asked.fidelityfx_dir);
     let _ = FACTS.set(Facts {
         adapter: default_adapter().map(|a| a.0).unwrap_or_default(),
         no_dlss,
@@ -747,7 +754,7 @@ fn notice_of(f: &Facts, dlss_live: bool, fsr_live: bool) -> Vec<String> {
             Some(NoDlss::Other(_)) => "DLSS UPSCALING DID NOT START (SEE THE LOG)",
             _ => "DLSS UPSCALING IS OFF: TURN IT ON IN F1 > DLSS",
         }.into());
-    } else if f.fsr_asked && !f.fsr_loaded {
+    } else if f.fsr_asked && !f.fsr_loaded && !fsr::may_load() {
         lines.push("FRAME GEN OFF: AMD FSR 3 FILES NOT FOUND".into());
         lines.push("(AMD FIDELITYFX DLLS, CTAVI_FIDELITYFX_DIR)".into());
     } else if no_dlss_fg {
@@ -1204,7 +1211,7 @@ fn game_device() -> Option<ID3D12Device> {
 /// before a start; `None` where either cannot be read.
 pub fn ram_and_page_files() -> Option<(u64, Vec<String>)> {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RegGetValueW};
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RRF_RT_REG_SZ, RegGetValueW};
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let key = wide(Path::new(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management"));
     let name = wide(Path::new("PagingFiles"));
@@ -1217,7 +1224,7 @@ pub fn ram_and_page_files() -> Option<(u64, Vec<String>)> {
             return None;
         }
         let read = |buf: *mut u16, size: &mut u32| {
-            RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr(), RRF_RT_REG_MULTI_SZ, std::ptr::null_mut(), buf.cast(), size)
+            RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr(), RRF_RT_REG_MULTI_SZ | RRF_RT_REG_SZ, std::ptr::null_mut(), buf.cast(), size)
         };
         let mut size = 0u32;
         if read(std::ptr::null_mut(), &mut size) != ERROR_SUCCESS {
@@ -1671,14 +1678,16 @@ pub(crate) fn simulation_end(frame: u32) {
 
 /// Called right before the first host `ExecuteCommandLists` of a frame to
 /// mark the start of GPU command-list submission (`RENDER_SUBMIT_START`).
-pub(crate) fn render_submit_begin() {
+/// `frame`: the title's frame the lists were submitted in, counted as
+/// `simulation_begin` counts it (`queue::presented() + 1` on the title's
+/// thread), so a frame id's markers are one title frame's. Not read here:
+/// the line (`queue::behind`) runs a frame's submissions after the title has
+/// presented it, and they then took the next frame's id.
+pub(crate) fn render_submit_begin(frame: u64) {
     if !pcl_active() {
         return;
     }
-    // The title's frame being made, counted as `simulation_begin` counts it
-    // (`queue::presented`), so a frame id's markers are one title frame's:
-    // the host's presents run behind the title's with the relay.
-    let frame = (crate::queue::presented().wrapping_add(1) as u32).max(1);
+    let frame = (frame as u32).max(1);
     if !advance_frame(&RENDER_SUBMIT_FRAME, frame) {
         return;
     }
@@ -3089,7 +3098,8 @@ fn hudless_for(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
 /// it), the host states they are in, and the back buffer's size.
 pub(crate) struct Planes<'a> {
     pub base: (&'a ID3D12Resource, u32),
-    pub overlay: Option<(&'a ID3D12Resource, u32)>,
+    pub has_overlay: bool,
+    pub ui_color: Option<(&'a ID3D12Resource, u32)>,
     pub size: [u32; 2],
 }
 
@@ -3163,10 +3173,11 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
 
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let mut snapshot = None;
+    let mut submitted_tag_code = None;
     let on = if fg_active {
         // Where the interface is no plane of its own (Series X): the copy of
         // this texture taken in front of the title's interface composite.
-        let hudless = if planes.overlay.is_none() && hudless_wanted() { hudless_for(planes.base.0) } else { None };
+        let hudless = if !planes.has_overlay && hudless_wanted() { hudless_for(planes.base.0) } else { None };
         let fresh = {
             let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
             latest
@@ -3198,10 +3209,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             // blends it). On an HDR output the interface plane is SDR and the
             // back buffer PQ, so only the scene (PQ, as the back buffer) is
             // tagged and frame generation finds the interface by the difference.
-            if let Some((over, over_state)) = planes.overlay {
+            if planes.has_overlay {
                 resources.push((abi::Resource::texture(planes.base.0.as_raw(), planes.base.1), abi::BUFFER_HUDLESS_COLOR, planes.size));
-                if !crate::host::hdr_active() {
-                    resources.push((abi::Resource::texture(over.as_raw(), over_state), abi::BUFFER_UI_COLOR_AND_ALPHA, planes.size));
+                if let Some((ui, state)) = planes.ui_color.filter(|_| !crate::host::hdr_active()) {
+                    resources.push((abi::Resource::texture(ui.as_raw(), state), abi::BUFFER_UI_COLOR_AND_ALPHA, planes.size));
                 }
             } else if let Some(copy) = &hudless {
                 // One plane with the interface drawn into it: the copy taken in
@@ -3220,6 +3231,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
             // SAFETY: tags of live textures in the states they are in at the
             // present (the line of submissions sends the present after them).
             let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+            submitted_tag_code = Some(code);
             if code != 0 {
                 once!(warn, "frame generation: slSetTagForFrame: {} ({code})", abi::result_name(code));
             }
@@ -3228,7 +3240,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
                 render = ?camera.render,
                 output = ?camera.output,
                 back_buffer = ?planes.size,
-                interface_plane = planes.overlay.is_some(),
+                interface_plane = planes.has_overlay,
+                ui_color = planes.ui_color.is_some(),
                 interface_free_copy = hudless.is_some(),
                 depth_state = format_args!("{:#x}", resources[0].0.state),
                 motion_state = format_args!("{:#x}", resources[1].0.state),
@@ -3275,7 +3288,8 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
     }
     let mut calls = calls();
     let wanted = if fg_active { framegen_wanted() } else { 0 };
-    let on = on && wanted != 0 && !crate::frame::pause_idle_active();
+    let pause_idle_veto = (on && wanted != 0).then(crate::frame::pause_idle_active);
+    let on = pause_idle_veto == Some(false);
     let desired_reflex = effective_reflex_mode(fg_active && on, asked_reflex_mode());
     if desired_reflex.as_sl() != calls.reflex_mode {
         sync_reflex(functions, &mut calls, desired_reflex);
@@ -3319,6 +3333,10 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
                 times = if on { generated + 1 } else { 0 },
                 code,
                 result = abi::result_name(code),
+                requested_multiplier = wanted,
+                video,
+                submitted_tag_code,
+                pause_idle_veto,
                 "DLSS Frame Generation switched"
             );
             // 39, "warning: out of VRAM": the options are set all the same, with the card's memory
@@ -3442,7 +3460,7 @@ const FG_DISABLED: u64 = u64::MAX;
 const FG_AWAITING_SAMPLE: u64 = u64::MAX - 1;
 static FG_PER: AtomicU64 = AtomicU64::new(FG_DISABLED);
 
-fn framegen_wanted() -> u32 {
+pub(crate) fn framegen_wanted() -> u32 {
     match FG_WANTED.load(Relaxed) {
         u32::MAX => framegen_times(),
         n => n,

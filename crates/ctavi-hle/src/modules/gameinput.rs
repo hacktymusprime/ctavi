@@ -32,6 +32,11 @@ use crate::{HleExport, HleModule};
 // PS4 pads (DualShock 4) and rumble from FrancescoGelosoEterea/VIscosity (d8db7a0).
 #[cfg(any(windows, test))]
 mod playstation;
+#[cfg(any(windows, test))]
+mod ps5_trigger;
+// The PS5 build's haptics on a DualSense's actuators (CTAVI_DS_HAPTICS=1), from lobomfz/VIctory-xmem#273.
+#[cfg(any(windows, test))]
+mod haptics;
 // Any other HID pad (no-name USB pads and the like), after VIscosity (d8db7a0).
 #[cfg(any(windows, test))]
 mod generic;
@@ -191,6 +196,48 @@ struct PadState {
     left_y: f32,
     right_x: f32,
     right_y: f32,
+}
+
+/// `CTAVI_SKIP_START=1` (off unless set): the title's start screen, where it
+/// waits for A (Enter on the keyboard) before it loads anything, is answered
+/// for the player. A is held for [`start_press::HELD`] once every
+/// [`start_press::EVERY`] on the pad the title sees, from the first poll
+/// until the world is first shown (`ctavi_gpu::world_since`), and not while
+/// the F1 menu is open. Presses the title is not waiting for (logos, the
+/// loading screen) do what the player's own would there. For starts nobody
+/// sits at (test runs, benches), and for players who would rather not wait
+/// at that screen.
+mod start_press {
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    /// One press in every period of this length.
+    pub(super) const EVERY: Duration = Duration::from_secs(2);
+    /// How long each press is held: the end of each period, so the first
+    /// poll is never a button already down.
+    pub(super) const HELD: Duration = Duration::from_millis(200);
+
+    fn asked() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var_os("CTAVI_SKIP_START").is_some_and(|v| v == "1");
+            if on {
+                tracing::info!("the start screen is answered for the player: A every 2 s until the world is shown (CTAVI_SKIP_START=1)");
+            }
+            on
+        })
+    }
+
+    /// Whether A is down `since` the first poll. Pure, for testing.
+    pub(super) fn down(since: Duration, world_shown: bool, menu_open: bool) -> bool {
+        !world_shown && !menu_open && since.as_millis() % EVERY.as_millis() >= (EVERY - HELD).as_millis()
+    }
+
+    /// Whether this poll presses A.
+    pub(super) fn now(menu_open: bool) -> bool {
+        static START: OnceLock<Instant> = OnceLock::new();
+        asked() && down(START.get_or_init(Instant::now).elapsed(), ctavi_gpu::world_since().is_some(), menu_open)
+    }
 }
 
 /// The pads' readings written to a file, and played back from one, for test
@@ -1059,6 +1106,14 @@ impl Hub {
             pads_only: pads_only(),
             menu_open: ctavi_gpu::SETTINGS_MENU_OPEN.load(Ordering::Relaxed),
             scripted,
+        };
+        // `CTAVI_SKIP_START=1`: A at the start screen, on the overlay, which
+        // reaches the title's pad whichever device that is (the one pad, the
+        // first host pad that has shown input, or the keyboard's stand-in).
+        let overlay = if start_press::now(routing.menu_open) {
+            PadOverlay { pad: merged(overlay.pad, PadState { buttons: A, ..Default::default() }), ..overlay }
+        } else {
+            overlay
         };
         let events = self
             .state()
@@ -2035,6 +2090,8 @@ static READING: Table<33> = Table([
 pub(crate) fn module() -> HleModule {
     #[cfg(windows)]
     playstation::install_hook();
+    #[cfg(windows)]
+    haptics::install();
     HleModule {
         name: "gameinput",
         dlls: &["gameinput.dll"],
@@ -3922,7 +3979,8 @@ mod host {
                 super::GAME_HWND.store(hwnd as usize, Ordering::Relaxed);
             }
             let map_active = crate::mousehook::is_map_active();
-            let in_menu = crate::mousehook::is_menu_or_paused();
+            let menu_cause = crate::mousehook::menu_or_paused_cause();
+            let in_menu = menu_cause.is_some();
             let want = super::should_capture_mouse(
                 super::native_mouse_enabled(),
                 super::USER_WANT_CAPTURE.load(Ordering::Relaxed),
@@ -3935,6 +3993,7 @@ mod host {
                     want,
                     window_focused = focused.is_some(),
                     in_menu,
+                    menu_cause = menu_cause.unwrap_or("none"),
                     map_active,
                     user_wants = super::USER_WANT_CAPTURE.load(Ordering::Relaxed),
                     "native mouse capture changes"
@@ -4285,6 +4344,28 @@ mod host {
         if from_world { world } else { Some(start) }
     }
 
+    /// `CTAVI_KEYS_UNTIL=world`: `CTAVI_KEYS` presses nothing from the
+    /// world's first frame on (`ctavi_gpu::world_since`). For keys that only
+    /// pass the start screens: an unattended profile run presses Enter (A)
+    /// every few seconds to get to the world, and A kept pressed in the world
+    /// skips cutscenes and talks to people (2026-12-04). `CTAVI_KEYS_FILE` is
+    /// not stopped.
+    fn until_world() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var("CTAVI_KEYS_UNTIL").is_ok_and(|v| v.trim().eq_ignore_ascii_case("world"));
+            if on {
+                tracing::info!("scripted keys stop at the world's first frame (CTAVI_KEYS_UNTIL=world)");
+            }
+            on
+        })
+    }
+
+    /// Whether [`until_world`] has ended the `CTAVI_KEYS` list.
+    fn script_ended(world: Option<Instant>, until_world: bool) -> bool {
+        until_world && world.is_some()
+    }
+
     /// Debugging aid: `CTAVI_KEYS=<seconds>:<key>,...` holds each key for
     /// 0.2 s that long after input starts (`<from>-<to>:<key>`: all that
     /// time; with `CTAVI_KEYS_FROM=world`, after the world's first frame),
@@ -4307,7 +4388,9 @@ mod host {
             (Instant::now(), keys.collect())
         });
         let (start, keys) = &*SCRIPT;
-        let mut down: Vec<u8> = match script_base(*start, ctavi_gpu::world_since(), from_world()) {
+        let world = ctavi_gpu::world_since();
+        let base = if script_ended(world, until_world()) { None } else { script_base(*start, world, from_world()) };
+        let mut down: Vec<u8> = match base {
             Some(base) => {
                 let now = base.elapsed();
                 keys.iter().filter(|&&(from, to, _)| (from..to).contains(&now)).map(|&(_, _, vk)| vk).collect()
@@ -4423,6 +4506,17 @@ mod host {
         assert_eq!(script_base(t, Some(world), false), Some(t));
         assert_eq!(script_base(t, None, true), None);
         assert_eq!(script_base(t, Some(world), true), Some(world));
+    }
+
+    #[test]
+    fn keys_until_the_world() {
+        let world = Instant::now();
+        // CTAVI_KEYS_UNTIL=world: the list runs until the world's first frame, and not after.
+        assert!(!script_ended(None, true));
+        assert!(script_ended(Some(world), true));
+        // Not set: the world changes nothing.
+        assert!(!script_ended(None, false));
+        assert!(!script_ended(Some(world), false));
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
@@ -4581,6 +4675,42 @@ mod tests {
 
     fn keys_pad() -> PadState {
         PadState { buttons: 7, left_trigger: 1.0, right_trigger: 1.0, left_x: 1.0, left_y: -1.0, right_x: 1.0, right_y: 1.0 }
+    }
+
+    /// `CTAVI_SKIP_START`: one press at the end of every period, a button
+    /// up at the first poll, and none once the world shows or while the F1
+    /// menu is open.
+    #[test]
+    fn the_start_screen_press_is_a_pulse_until_the_world() {
+        use start_press::{EVERY, HELD, down};
+        let ms = Duration::from_millis;
+        assert!(!down(ms(0), false, false));
+        assert!(!down(EVERY - HELD - ms(1), false, false));
+        assert!(down(EVERY - HELD, false, false));
+        assert!(down(EVERY - ms(1), false, false));
+        // Up again between presses: the title sees each one go down.
+        assert!(!down(EVERY, false, false));
+        assert!(down(EVERY * 5 - ms(1), false, false));
+        // Every poll (8 ms apart) of one period: down for HELD, in one piece.
+        let polls: Vec<bool> = (0..EVERY.as_millis() as u64).step_by(8).map(|t| down(ms(t), false, false)).collect();
+        assert_eq!(polls.iter().filter(|&&d| d).count(), (HELD.as_millis() / 8) as usize);
+        assert_eq!(polls.windows(2).filter(|w| w[0] != w[1]).count(), 1);
+        assert!(!down(EVERY - ms(1), true, false));
+        assert!(!down(EVERY - ms(1), false, true));
+    }
+
+    /// The press reaches the title's pad as the overlay does: the one pad,
+    /// and without it the keyboard's stand-in while no host pad has shown input.
+    #[test]
+    fn a_press_on_the_overlay_reaches_the_pad_the_title_sees() {
+        for one_pad in [true, false] {
+            let (hub, host) = fake_with(one_pad);
+            host.lock().unwrap().overlay = PadState { buttons: A, ..Default::default() };
+            hub.poll();
+            let state = hub.state();
+            let Value::Pad(pad) = &state.slots[FALLBACK].history.back().unwrap().value else { unreachable!() };
+            assert_eq!(pad.buttons, A, "one_pad {one_pad}");
+        }
     }
 
     #[test]

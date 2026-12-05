@@ -92,7 +92,7 @@ if (Test-Path -LiteralPath $menuFile) {
 }
 # AMD's files are wanted when FSR 3 was chosen outright, or when auto has no DLSS frame generation to use.
 $needsFsr = ($fgType -eq 'fsr') -or ($fgType -eq 'auto' -and $gpuName -and -not (Test-DlssFrameGenCard $gpuName))
-$hasFsr = Test-Path (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll')
+$hasFsr = Test-Path -LiteralPath (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll')
 $fsrText = if ($hasFsr) {
     "present ($fx)"
 } elseif ($needsFsr) {
@@ -116,10 +116,10 @@ if ($Check) {
     Write-Host "repo:    $repo"
     Write-Host "game:    $gameExe"
     Write-Host "mode:    $Mode ($what)"
-    Write-Host "DLSS:    $(if (Test-Path (Join-Path $sl 'sl.interposer.dll')) { 'present' } else { 'not yet (downloaded at first start)' })"
+    Write-Host "DLSS:    $(if (Test-Path -LiteralPath (Join-Path $sl 'sl.interposer.dll')) { 'present' } else { 'not yet (downloaded at first start)' })"
     Write-Host "GPU:     $(if ($gpuName) { $gpuName } else { 'no NVIDIA card found' })"
     Write-Host "FSR 3:   $fsrText"
-    Write-Host "built:   $(if (Test-Path $ctavi) { 'yes' } else { 'no (built at first start)' })"
+    Write-Host "built:   $(if (Test-Path -LiteralPath $ctavi -PathType Leaf) { 'yes' } else { 'no (built at first start)' })"
     Write-Host "HAGS:    $hagsText"
     exit 0
 }
@@ -129,11 +129,11 @@ if (Get-Process ctavi -ErrorAction SilentlyContinue) { Write-Host 'The game is a
 if (-not $NoBackup) {
     # Ask the runner in the same working directory as play-nvidia.ps1 so path overrides
     # and ctavi.toml select the same saves for backup and play.
-    Push-Location $repo
+    Push-Location -LiteralPath $repo
     $encoding = [Console]::OutputEncoding
     try {
         [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-        $config = if (Test-Path $ctavi) { & $ctavi config }
+        $config = if (Test-Path -LiteralPath $ctavi -PathType Leaf) { & $ctavi config }
                   else { cargo run --quiet --locked --release -p ctavi -- config }
         $dataLine = $config | Select-String '^data_dir\s+: (.+)$'
         if ($LASTEXITCODE -ne 0 -or -not $dataLine) { throw 'Could not determine the save directory for backup.' }
@@ -162,7 +162,7 @@ if (-not $NoBackup) {
 }
 
 # 3. NVIDIA's DLSS and frame generation files, once.
-if (-not (Test-Path (Join-Path $sl 'sl.interposer.dll'))) {
+if (-not (Test-Path -LiteralPath (Join-Path $sl 'sl.interposer.dll'))) {
     Write-Host 'Getting NVIDIA DLSS files (about 70 MB, once) ...'
     try { & (Join-Path $PSScriptRoot 'get-nvidia-sdks.ps1') }
     catch { Write-Host "Could not get them ($($_.Exception.Message)): the game runs without DLSS and frame generation." }
@@ -178,14 +178,14 @@ if ($opts.FrameGen -and $needsFsr -and -not $hasFsr) {
     }
     try {
         & (Join-Path $PSScriptRoot 'get-amd-fsr.ps1')
-        $hasFsr = Test-Path (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll')
+        $hasFsr = Test-Path -LiteralPath (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll')
     } catch { Write-Host "Could not get them ($($_.Exception.Message)): the game runs without frame generation." }
     if (-not $hasFsr) { Write-Host "AMD's files are still not in ${fx}: frame generation stays off. Get-AMD-FSR.cmd gets them on its own." }
 }
 if ($hagsOff) { Write-Host 'Hardware-accelerated GPU scheduling is off: frame generation will not work until it is on.' }
 
 # 4. Start (play-nvidia.ps1 builds target\release\ctavi.exe the first time).
-if (-not (Test-Path $ctavi)) { Write-Host 'First start: building the layer, a few minutes ...' }
+if (-not (Test-Path -LiteralPath $ctavi -PathType Leaf)) { Write-Host 'First start: building the layer, a few minutes ...' }
 Write-Host "Starting the game: $what"
 Write-Host 'In the game: F1 settings menu, F3 stats panel. Keep this window open while playing.'
 $env:CTAVI_GAME_DIR = $GameDir
