@@ -552,8 +552,12 @@ pub(crate) fn with_copy_queue_sync(
     Ok(())
 }
 
+/// Minimum host physical RAM (GiB) required to auto-enable [`residency_priority_on`].
+const RESIDENCY_PRIORITY_MIN_RAM_GB: u64 = 24;
+
 /// Whether new memory the card writes is given a high residency priority
-/// (`CTAVI_RESIDENCY_PRIORITY=1`; off otherwise, all of it normal).
+/// (`CTAVI_RESIDENCY_PRIORITY`: `1` always on, `0` always off, unset/`auto`
+/// enabled when the host has more than 24 GiB of physical RAM).
 ///
 /// What it does: `D3D12_RESIDENCY_PRIORITY_HIGH` on committed render targets,
 /// depth and unordered-access memory on the card, and on the heaps aliased
@@ -573,14 +577,41 @@ pub(crate) fn with_copy_queue_sync(
 /// fps, GPU 57 against 70 ms. On an RTX 5060 Ti 8 GB with 32 GB of RAM (a
 /// tester): an even median and a lower P99 in three pairs.
 ///
-/// Why it is opt-in: on an RTX 4060 Laptop 8 GB with 16 GB of RAM a tester
-/// saw the device removed after a 9 s frame with it on, because what Windows
-/// pages then goes to the PC's memory, which a small PC cannot absorb.
+/// Why small-RAM systems keep it off by default: on an RTX 4060 Laptop 8 GB
+/// with 16 GB of RAM a tester saw the device removed after a 9 s frame with
+/// it on, because what Windows pages then goes to the PC's memory, which a
+/// small PC cannot absorb.
 ///
 /// A hint only: nothing reads or writes differently, and a card under its
 /// budget pages nothing.
+fn total_physical_ram_gb() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then(|| m.ullTotalPhys.div_ceil(1 << 30))
+}
+
+fn residency_priority_for(asked: Option<&str>, ram_gb: Option<u64>) -> bool {
+    match asked.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        None | Some("") | Some("auto") => ram_gb.is_some_and(|gb| gb > RESIDENCY_PRIORITY_MIN_RAM_GB),
+        Some(_) => false,
+    }
+}
+
 fn residency_priority_on() -> bool {
-    let on = crate::asked_for!("CTAVI_RESIDENCY_PRIORITY");
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    if let Some(bit) = crate::ab::bit("CTAVI_RESIDENCY_PRIORITY") {
+        return crate::ab::on(bit);
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let asked = std::env::var("CTAVI_RESIDENCY_PRIORITY").ok();
+        residency_priority_for(asked.as_deref(), total_physical_ram_gb())
+    });
     static SAID: std::sync::Once = std::sync::Once::new();
     if on {
         SAID.call_once(|| tracing::info!("CTAVI_RESIDENCY_PRIORITY=1: render targets, depth and memory shaders write get a high residency priority"));
@@ -662,6 +693,10 @@ pub(crate) fn prioritise_target_heap(device: &ID3D12Device, heap: &ID3D12Heap) {
 /// It is given its residency priority first ([`prioritise`]).
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
     prioritise(device, object);
+    make_resident_only(device, object)
+}
+
+fn make_resident_only(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
     if !wait_resident() {
         return Ok(());
     }
@@ -753,7 +788,10 @@ static LATER_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atom
 
 /// New memory (made with [`not_resident`]) is resident when this returns,
 /// and mapped too with `map`; with [`resident_later`], asked to be.
+/// Always applies [`prioritise`] before any early return so residency priority
+/// still takes effect with `CTAVI_RESIDENT_LATER=1` or `CTAVI_WAIT_RESIDENT=0`.
 pub(crate) fn resident_soon(device: &ID3D12Device, object: &impl Interface, map: bool) -> windows::core::Result<()> {
+    prioritise(device, object);
     if !wait_resident() {
         return Ok(());
     }
@@ -778,7 +816,7 @@ pub(crate) fn resident_soon(device: &ID3D12Device, object: &impl Interface, map:
         LATER_STATS[1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         return Ok(());
     }
-    resident(device, object)?;
+    make_resident_only(device, object)?;
     if map { mapped(device) } else { Ok(()) }
 }
 
@@ -2678,6 +2716,38 @@ mod tests {
         assert_eq!(super::residency_priority(uav, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L1), high);
     }
 
+    #[test]
+    fn residency_priority_honors_override_and_ram_threshold() {
+        assert!(!super::residency_priority_for(None, Some(16)));
+        assert!(!super::residency_priority_for(None, Some(24)));
+        assert!(super::residency_priority_for(None, Some(32)));
+        assert!(super::residency_priority_for(None, Some(64)));
+        assert!(super::residency_priority_for(Some("auto"), Some(32)));
+        assert!(!super::residency_priority_for(Some("auto"), Some(16)));
+        assert!(super::residency_priority_for(Some("1"), Some(8)));
+        assert!(!super::residency_priority_for(Some("0"), Some(64)));
+        assert!(!super::residency_priority_for(None, None));
+    }
+
+    #[test]
+    fn late_wait_lists_defaults_to_384_and_honors_override() {
+        assert_eq!(super::late_most_of(None), 384);
+        assert_eq!(super::late_most_of(Some("")), 384);
+        assert_eq!(super::late_most_of(Some("not_a_number")), 384);
+        assert_eq!(super::late_most_of(Some(" 256 ")), 256);
+        assert_eq!(super::late_most_of(Some("512")), 512);
+        assert_eq!(super::late_most_of(Some("0")), 1);
+    }
+
+    #[test]
+    fn d3d12_names_only_enabled_when_requested() {
+        assert!(!super::d3d12_names_for(None));
+        assert!(!super::d3d12_names_for(Some("0")));
+        assert!(!super::d3d12_names_for(Some("")));
+        assert!(super::d3d12_names_for(Some("1")));
+        assert!(super::d3d12_names_for(Some(" 1 ")));
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -4157,12 +4227,25 @@ pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
     name_it(object, text);
 }
 
+/// Whether D3D12 debug names (`ID3D12Object::SetName`) are applied even when
+/// DRED is off (`CTAVI_D3D12_NAMES=1`; useful for Nsight Graphics / PIX traces
+/// without paying DRED breadcrumb overhead).
+fn d3d12_names_for(asked: Option<&str>) -> bool {
+    asked.is_some_and(|v| v.trim() == "1")
+}
+
+fn d3d12_names_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| d3d12_names_for(std::env::var("CTAVI_D3D12_NAMES").ok().as_deref()))
+}
+
 fn name_it(object: &impl Interface, text: impl FnOnce() -> String) {
+    let set_name = dred_any() || d3d12_names_on();
     #[cfg(any(feature = "diagnostics", feature = "record"))]
     if crate::replay::record::on() {
         let text = text();
         crate::replay::record::name(object, &text);
-        if dred_any()
+        if set_name
             && let Ok(object) = object.cast::<ID3D12Object>()
         {
             // SAFETY: a plain call on a live object.
@@ -4170,7 +4253,7 @@ fn name_it(object: &impl Interface, text: impl FnOnce() -> String) {
         }
         return;
     }
-    if dred_any()
+    if set_name
         && let Ok(object) = object.cast::<ID3D12Object>()
     {
         // SAFETY: a plain call on a live object.
@@ -6420,20 +6503,17 @@ mod relay_tests {
 }
 
 /// The most host lists in the air before the flights are settled
-/// (`CTAVI_LATE_WAIT_LISTS`, 256; `=128` is the value before: with the
-/// relay it stopped the submitting thread twice a frame for 92-103 ms in
-/// all while the card stood idle 64-113 ms a frame, runs 158, 159 and 162;
-/// 32 settled the flights three times a
-/// frame in run 92 and 64 still 1.3-1.7 times in run 99, with 12,919 tables
-/// asked and none refused; watch "tables asked, N refused"): their dynamic
-/// descriptor slots, upload
-/// memory and scratch chunks are held until then, and a frame's lists held
-/// all at once ran the slots out before (run 45).
+/// (`CTAVI_LATE_WAIT_LISTS`, default 384; previously 256, `=128` before that).
+/// Series X scenes commonly submit ~215-325 lists per frame, so 256 triggered
+/// mid-frame settle stalls (`WHY_MOST`) while dynamic descriptor slot rings had
+/// full headroom; 384 keeps a dense frame in flight while staying bounded.
+fn late_most_of(asked: Option<&str>) -> usize {
+    asked.and_then(|v| v.trim().parse().ok()).unwrap_or(384).max(1)
+}
+
 fn late_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
-    *MOST.get_or_init(|| {
-        std::env::var("CTAVI_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(1)
-    })
+    *MOST.get_or_init(|| late_most_of(std::env::var("CTAVI_LATE_WAIT_LISTS").ok().as_deref()))
 }
 
 /// Whether a submission with bottom-of-pipe writes may fly
