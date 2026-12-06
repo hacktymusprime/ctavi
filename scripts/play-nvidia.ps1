@@ -161,7 +161,7 @@ $settings = @{
     # CTAVI_POOL_SMALL=auto, as play mode: small textures at 4 KiB in blocks of their own with a discrete NVIDIA
     # card (about 2.4 GB less on the card at the bench); other cards keep 64 KiB steps until tested
     CTAVI_PRELUDE_UPLOADS = '1'; CTAVI_SHOW_NEW_LATER = '1'; CTAVI_POOL_SMALL = 'auto'; CTAVI_TABLED_REREAD = '1'
-    CTAVI_QUEUE_HOST_TEXTURES = '0'; CTAVI_TEXTURE_ROOM_PERCENT = '86'
+    CTAVI_QUEUE_HOST_TEXTURES = '0'; CTAVI_TEXTURE_ROOM_PERCENT = '75'
     # Descriptor heaps' records
     CTAVI_HEAP_SYNC_FIRST = '1'; CTAVI_SYNC_IN_PLACE = '1'; CTAVI_SPANS_QUICK = '1'; CTAVI_SYNC_FINE = '1'
     CTAVI_HEAP_SYNC_AT_SUBMIT = '1'
@@ -224,7 +224,7 @@ if ($Dlss -ne 'off' -and $FgType -ne 'fsr4') {
         # to nine tenths of its budget (on a 12 GB card it then ran out: no generated frames). On from the start, it
         # is left a fifth of the budget; ready but off, a little less is held back.
         if ($settings.CTAVI_FRAMEGEN -eq '1') {
-            $settings.CTAVI_TEXTURE_ROOM_PERCENT = if ($FrameGen -and $timesWanted -gt 2) { '74' } elseif ($FrameGen) { '80' } else { '86' }
+            $settings.CTAVI_TEXTURE_ROOM_PERCENT = if ($FrameGen -and $timesWanted -gt 2) { '74' } else { '75' }
             # (held back only when a frame-generation backend was made available on this adapter)
             $settings.CTAVI_FRAMEGEN_ROOM_RESERVE = '1'
         }
@@ -267,7 +267,7 @@ if ($FgType -ne 'dlss' -and ($FrameGen -or ($FrameGenReady -and -not $NoFrameGen
     if ($FgType -in 'fsr', 'fsr4') { $settings.Remove('CTAVI_FRAMEGEN') }
     if (-not $settings.CTAVI_FRAMEGEN_X) { $settings.CTAVI_FRAMEGEN_X = if ($FrameGen) { [string]$timesWanted } else { '0' } }
     if (-not $settings.CTAVI_FRAMEGEN_ROOM_RESERVE) {
-        $settings.CTAVI_TEXTURE_ROOM_PERCENT = if ($FrameGen) { '80' } else { '86' }
+        $settings.CTAVI_TEXTURE_ROOM_PERCENT = '75'
         $settings.CTAVI_FRAMEGEN_ROOM_RESERVE = '1'
     }
 }

@@ -160,7 +160,10 @@ const SETTINGS: &[(&str, &str)] = &[
     ("CTAVI_POOL_SMALL", "auto"),
     ("CTAVI_TABLED_REREAD", "1"),
     ("CTAVI_QUEUE_HOST_TEXTURES", "0"),
-    ("CTAVI_TEXTURE_ROOM_PERCENT", "86"),
+    ("CTAVI_TEXTURE_ROOM_PERCENT", "75"),
+    ("CTAVI_DUE_INDEX", "1"),
+    ("CTAVI_TEXTURE_SUPERSEDED", "1"),
+    ("CTAVI_POOL_TRIM", "1"),
     // Descriptor heaps' records
     ("CTAVI_HEAP_SYNC_FIRST", "1"),
     ("CTAVI_SYNC_IN_PLACE", "1"),
@@ -173,8 +176,9 @@ const SETTINGS: &[(&str, &str)] = &[
     // (CTAVI_AMBIENT_SPECULAR off: its stand-in reflections took garbage colours, whole
     // vehicles green or purple, 2026-11-28; F1 REFLECTION ESTIMATE turns it on)
     // Rays miss every node while the structure builder is off (no garbage
-    // light from unbuilt structures: purple/magenta plants)
+    // light from unbuilt structures: purple/magenta plants), and BVH-only passes are skipped
     ("CTAVI_BVH_MISS", "1"),
+    ("CTAVI_RT_SKIP_DEAD", "1"),
     // NaN and infinity in written colours become 0 (no black blobs spread
     // by blur and the temporal upscaler)
     ("CTAVI_NAN_SCRUB", "1"),
@@ -1456,9 +1460,8 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             set("CTAVI_FRAMEGEN", "1");
             set("CTAVI_FRAMEGEN_X", &x.to_string());
             // Frame generation takes 1.5 to 2 GB of the card's memory, which the layer
-            // otherwise fills with textures: on from the start it is left a fifth of the
-            // budget; ready but off, a little less is held back.
-            set("CTAVI_TEXTURE_ROOM_PERCENT", if framegen { "80" } else { "86" });
+            // otherwise fills with textures: keep 25% of the budget free by default.
+            set("CTAVI_TEXTURE_ROOM_PERCENT", "75");
             set("CTAVI_FRAMEGEN_ROOM_RESERVE", "1");
             // On from the start: the textures placed while the world loads stop earlier
             // still, for what comes onto the card after them (`pool::park_card_target`).
@@ -1489,7 +1492,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         let x = *framegen_x.get_or_insert(if framegen { times } else { 0 });
         set("CTAVI_FRAMEGEN_X", &x.to_string());
         if !s.contains_key("CTAVI_FRAMEGEN_ROOM_RESERVE") {
-            s.insert("CTAVI_TEXTURE_ROOM_PERCENT".to_owned(), if framegen { "80" } else { "86" }.to_owned());
+            s.insert("CTAVI_TEXTURE_ROOM_PERCENT".to_owned(), "75".to_owned());
             s.insert("CTAVI_FRAMEGEN_ROOM_RESERVE".to_owned(), "1".to_owned());
         }
     }
@@ -3680,17 +3683,17 @@ mod tests {
         assert_eq!(get("CTAVI_NATIVE_1440P"), Some("1"));
         assert_eq!((get("CTAVI_DLSS"), get("CTAVI_DLSS_MODE")), (Some("1"), Some("quality")));
         assert_eq!(get("CTAVI_STREAMLINE_DIR"), Some(r"C:\nvidia"));
-        // frame generation off and not made ready: no swap chain of Streamline's, baseline 86% texture room
+        // frame generation off and not made ready: no swap chain of Streamline's, baseline 75% texture room
         assert!(!s.contains_key("CTAVI_FRAMEGEN") && !s.contains_key("CTAVI_FRAMEGEN_X"));
         assert!(!s.contains_key("CTAVI_FSR_FRAMEGEN") && !s.contains_key("CTAVI_FRAMEGEN_ROOM_RESERVE"));
-        assert_eq!(get("CTAVI_TEXTURE_ROOM_PERCENT"), Some("86"));
+        assert_eq!(get("CTAVI_TEXTURE_ROOM_PERCENT"), Some("75"));
         // ready, off, with a little memory held back for it, when asked
         let mut o = options();
         o.framegen_ready = true;
         let (s, _) = settings(&o, &[], Some(dir));
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!((get("CTAVI_FRAMEGEN"), get("CTAVI_FRAMEGEN_X")), (Some("1"), Some("0")));
-        assert_eq!(get("CTAVI_TEXTURE_ROOM_PERCENT"), Some("86"));
+        assert_eq!(get("CTAVI_TEXTURE_ROOM_PERCENT"), Some("75"));
         assert_eq!(get("CTAVI_FRAMEGEN_ROOM_RESERVE"), Some("1"));
         assert_eq!(get("CTAVI_FRAME_INTERVAL_US"), Some("1000"));
         assert_eq!((get("CTAVI_MENU_DLSS"), get("CTAVI_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
@@ -3825,7 +3828,7 @@ CTAVI_MENU_ULTRA=1
         // nor FSR 3 frame generation, off and not made ready
         assert!(!s.contains_key("CTAVI_FSR_FRAMEGEN") && !s.contains_key("CTAVI_FRAMEGEN_X"));
         assert!(!s.contains_key("CTAVI_FRAMEGEN_ROOM_RESERVE"));
-        assert_eq!(get("CTAVI_TEXTURE_ROOM_PERCENT"), Some("86"));
+        assert_eq!(get("CTAVI_TEXTURE_ROOM_PERCENT"), Some("75"));
         assert_eq!(get("CTAVI_MENU_FG_TYPE"), Some("auto"));
         // nor when asked: made ready without DLSS, the title's own FidelityFX check stopped the
         // game (#331, #459)
@@ -4025,7 +4028,7 @@ CTAVI_TEX_PARK_LESS_SETTLE=0
         // the Series S profile has no picture size of its own
         assert_eq!(get("CTAVI_NATIVE_1440P"), None);
         assert_eq!((get("CTAVI_DLSS_MODE"), get("CTAVI_FRAMEGEN_X")), (Some("performance"), Some("6")));
-        assert_eq!(get("CTAVI_TEXTURE_ROOM_PERCENT"), Some("80"));
+        assert_eq!(get("CTAVI_TEXTURE_ROOM_PERCENT"), Some("75"));
         assert_eq!(get("CTAVI_TEX_PARK_LESS_SETTLE"), Some("1"));
         assert_eq!(get("CTAVI_FRAME_INTERVAL_US"), Some("16667"));
         // a switch with a value is set, an empty one unset; the menu's own choices are not switches
@@ -4378,7 +4381,7 @@ CTAVI_MENU_S_RES=360
         let (mut s, _) = settings(&options(), &[], Some(Path::new("x")));
         assert!(auto_switches(&mut s, &[], &options()).is_empty());
         assert!(!s.contains_key("CTAVI_PIPELINE_WORKERS"));
-        assert_eq!(s.get("CTAVI_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("86"));
+        assert_eq!(s.get("CTAVI_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("75"));
         // --set 0 beats a file's 1.
         let mut o = options();
         o.more = vec![format!("{AUTO_SWITCHES}=0")];

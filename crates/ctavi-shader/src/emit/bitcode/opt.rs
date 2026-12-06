@@ -1663,7 +1663,13 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => effects[*f as usize],
+            Op::Call(f, _) => {
+                if self.tags.get(&i) == Some(&Tag::ViewMetadata) {
+                    Effect::Pure
+                } else {
+                    effects[*f as usize]
+                }
+            }
         }
     }
 
@@ -2446,7 +2452,7 @@ impl Module {
                         || self.is_in_bounds_const_global_ptr(*p, self.insts[i as usize].ty))
             }
             Op::Call(f, _) => {
-                if effects[*f as usize] != Effect::Pure {
+                if self.class(effects, i) != Effect::Pure {
                     return false;
                 }
                 if guaranteed {
@@ -6111,6 +6117,94 @@ mod tests {
         assert!(licm_cbuf() >= 1, "the default moves constant rows");
         assert!(!k.m.blocks[guarded].body.contains(&inst_id(row)), "the constant row leaves the loop");
         assert!(k.m.blocks[guarded].body.contains(&inst_id(moving)), "a row at the loop's index stays");
+    }
+
+    #[test]
+    fn licm_hoists_unconditional_view_metadata_but_leaves_guarded_loads() {
+        let inst_id = |v: V| match v {
+            V::Inst(i) => i,
+            _ => panic!("expected V::Inst, got {v:?}"),
+        };
+        let mut k = kit();
+        let (i32t, i1t) = (k.m.int(32), k.m.int(1));
+        let hty = k.m.func_ty(i32t, vec![i32t, i32t, i32t, i1t]);
+        let rty = k.m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let bind = k.m.function("dx.op.createHandleFromBinding", hty, Some(Attr::ReadNone), false);
+        let raw = k.m.function("dx.op.rawBufferLoad.f32", rty, Some(Attr::ReadOnly), false);
+        let (k0, k1, k4, k139, k217, k252) = (k.m.i32(0), k.m.i32(1), k.m.i32(4), k.m.i32(139), k.m.i32(217), k.m.i32(252));
+        let no = k.m.bool(false);
+        let handle = k.m.call(k.b, bind, vec![k217, k0, k252, no]);
+        let slot_off = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let cond_val = k.m.call(k.b, k.reads, vec![k1, k0]);
+        let (head, guarded, latch, exit) = (k.m.new_block(), k.m.new_block(), k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::Br(head));
+
+        let idx = k.m.phi(head, i32t);
+        let meta_hdr = k.m.call(head, raw, vec![k139, handle, slot_off]);
+        k.m.tag(meta_hdr, Tag::ViewMetadata);
+        let plain_hdr = k.m.call(head, raw, vec![k139, handle, slot_off]);
+        let has = k.m.cmp(head, pred::NE, cond_val, k0);
+        k.m.terminate(head, Term::CondBr(has, guarded, latch));
+
+        let meta_guarded = k.m.call(guarded, raw, vec![k139, handle, slot_off]);
+        k.m.tag(meta_guarded, Tag::ViewMetadata);
+        let sum = k.m.bin(guarded, Bin::Add, meta_hdr, meta_guarded);
+        let sum2 = k.m.bin(guarded, Bin::Add, sum, plain_hdr);
+        k.m.call(guarded, k.writes, vec![idx, sum2]);
+        k.m.terminate(guarded, Term::Br(latch));
+
+        let next = k.m.bin(latch, Bin::Add, idx, k1);
+        let more = k.m.cmp(latch, pred::IULT, next, k4);
+        k.m.terminate(latch, Term::CondBr(more, head, exit));
+        k.m.set_phi(idx, vec![(k0, k.b), (next, latch)]);
+        k.m.terminate(exit, Term::Ret);
+
+        k.m.optimise(LICM);
+        assert!(!k.m.blocks[head].body.contains(&inst_id(meta_hdr)), "unconditional ViewMetadata load must hoist");
+        assert!(k.m.blocks[k.b].body.contains(&inst_id(meta_hdr)), "hoisted load lands in preheader");
+        assert!(k.m.blocks[head].body.contains(&inst_id(plain_hdr)), "untagged rawBufferLoad must stay");
+        assert!(k.m.blocks[guarded].body.contains(&inst_id(meta_guarded)), "conditional ViewMetadata load must not speculate");
+    }
+
+    #[test]
+    fn reuse_dedups_view_metadata_across_uav_writes_and_blocks() {
+        let mut k = kit();
+        let (i32t, i1t) = (k.m.int(32), k.m.int(1));
+        let hty = k.m.func_ty(i32t, vec![i32t, i32t, i32t, i1t]);
+        let rty = k.m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let voidt = k.m.void();
+        let wty = k.m.func_ty(voidt, vec![i32t, i32t, i32t]);
+        let bind = k.m.function("dx.op.createHandleFromBinding", hty, Some(Attr::ReadNone), false);
+        let raw = k.m.function("dx.op.rawBufferLoad.f32", rty, Some(Attr::ReadOnly), false);
+        let uav_store = k.m.function("dx.op.rawBufferStore.f32", wty, None, false);
+        let (k0, k139, k140, k217, k252) = (k.m.i32(0), k.m.i32(139), k.m.i32(140), k.m.i32(217), k.m.i32(252));
+        let no = k.m.bool(false);
+        let handle = k.m.call(k.b, bind, vec![k217, k0, k252, no]);
+        let slot_off = k.m.call(k.b, k.reads, vec![k0, k0]);
+
+        let meta_first = k.m.call(k.b, raw, vec![k139, handle, slot_off]);
+        k.m.tag(meta_first, Tag::ViewMetadata);
+        let plain_first = k.m.call(k.b, raw, vec![k139, handle, slot_off]);
+        k.m.call(k.b, uav_store, vec![k140, handle, slot_off]);
+        let next = k.m.new_block();
+        k.m.terminate(k.b, Term::Br(next));
+
+        let meta_second = k.m.call(next, raw, vec![k139, handle, slot_off]);
+        k.m.tag(meta_second, Tag::ViewMetadata);
+        let plain_second = k.m.call(next, raw, vec![k139, handle, slot_off]);
+        let s1 = k.m.bin(next, Bin::Add, meta_first, meta_second);
+        let s2 = k.m.bin(next, Bin::Add, plain_first, plain_second);
+        let s3 = k.m.bin(next, Bin::Add, s1, s2);
+        k.m.call(next, k.writes, vec![k0, s3]);
+        k.m.terminate(next, Term::Ret);
+
+        k.m.optimise(REUSE | LOADS);
+        let raw_loads_in_next = k.m.blocks[next]
+            .body
+            .iter()
+            .filter(|&&id| matches!(k.m.insts[id as usize].op, Op::Call(f, _) if k.m.funcs[f as usize].name == "dx.op.rawBufferLoad.f32"))
+            .count();
+        assert_eq!(raw_loads_in_next, 1, "only untagged rawBufferLoad should remain in dominated block");
     }
 
     #[test]

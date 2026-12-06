@@ -11665,6 +11665,7 @@ impl Host {
             stage.next("sending: the slots steps on the card fill");
             slots.write();
         }
+        prepend_strides_copy(&mut h.lists, &mut h.firsts, self.strides_copy_list(h.fence));
         split.part(15);
         stage.next("sending: the lists");
         // When it runs on the card, for the timeline.
@@ -12616,6 +12617,7 @@ impl Host {
         if let Some(slots) = later_slots {
             slots.write();
         }
+        prepend_strides_copy(&mut lists, &mut firsts, self.strides_copy_list(*submitted + 1));
         split.part(15);
         let prepared = std::time::Instant::now();
         next("submit: sending");
@@ -21759,6 +21761,19 @@ impl Host {
     pub(crate) fn uav_buffer_now(&self, size: u64) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
+        self.default_buffer_now(size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, "an unordered access buffer")
+    }
+
+    /// A device-local (`D3D12_HEAP_TYPE_DEFAULT`) read-only buffer in
+    /// `D3D12_RESOURCE_STATE_COMMON` and its GPU virtual address.
+    pub(crate) fn vram_buffer(&self, size: u64) -> Option<(ID3D12Resource, u64)> {
+        let buffer = self.default_buffer_now(size, D3D12_RESOURCE_FLAG_NONE, "a read-only card buffer")?;
+        // SAFETY: committed buffer resource is live and sized at least 1 byte.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        Some((buffer, gpu))
+    }
+
+    fn default_buffer_now(&self, size: u64, flags: D3D12_RESOURCE_FLAGS, tag: &str) -> Option<ID3D12Resource> {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
@@ -21774,7 +21789,7 @@ impl Host {
                 Quality: 0,
             },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            Flags: flags,
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
@@ -21791,8 +21806,10 @@ impl Host {
         };
         #[cfg(feature = "diagnostics")]
         if let Some(b) = &buffer {
-            crate::book::made(b, || "an unordered access buffer".into());
+            crate::book::made(b, || tag.into());
         }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = tag;
         let made = made.and_then(|()| match &buffer {
             Some(b) if wait_resident_buffers() => resident_soon(&self.device, b, true),
             _ => buffer_mapped(&self.device),
@@ -21811,9 +21828,108 @@ impl Host {
                 buffer
             }
             Err(e) => {
-                tracing::warn!(error = %e, size, "no unordered-access buffer");
+                tracing::warn!(error = %e, size, "no device-local buffer");
                 None
             }
+        }
+    }
+
+    /// Records a pre-submission command list copying dirty 4 KiB pages of
+    /// descriptor-heap `strides` tables from upload memory into VRAM, transitioning
+    /// each target buffer to shader-resource read states before title lists run.
+    fn strides_copy_list(&self, fence_done: u64) -> Option<ID3D12CommandList> {
+        struct Copier {
+            allocator: ID3D12CommandAllocator,
+            list: ID3D12GraphicsCommandList,
+            fence_done: u64,
+            kept: Vec<ID3D12Resource>,
+            device: usize,
+        }
+        // SAFETY: D3D12 command allocators, lists, and resources are free-threaded.
+        unsafe impl Send for Copier {}
+
+        static COPIERS: Mutex<std::collections::VecDeque<Copier>> = Mutex::new(std::collections::VecDeque::new());
+
+        let copies = crate::descriptor::take_strides_dirty();
+        if copies.is_empty() {
+            return None;
+        }
+        let dev_key = self.device.as_raw() as usize;
+        // SAFETY: `self.fence` is live on `self.device`.
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        let recycled = {
+            let mut pool = COPIERS.lock().unwrap_or_else(|e| e.into_inner());
+            let idx = pool.iter().position(|c| c.device == dev_key && completed >= c.fence_done);
+            idx.and_then(|i| pool.remove(i))
+        };
+        let (allocator, list) = if let Some(mut c) = recycled {
+            c.kept.clear();
+            // SAFETY: `completed >= c.fence_done` proved GPU execution finished.
+            let ok = unsafe { c.allocator.Reset().and_then(|()| c.list.Reset(&c.allocator, None)) };
+            if ok.is_err() {
+                return None;
+            }
+            (c.allocator, c.list)
+        } else {
+            // SAFETY: plain D3D12 command allocator and closed/open list creation.
+            let made: windows::core::Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> = unsafe {
+                (|| {
+                    let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                    let list: ID3D12GraphicsCommandList =
+                        self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                    Ok((allocator, list))
+                })()
+            };
+            match made {
+                Ok(pair) => pair,
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not create strides VRAM sync list");
+                    return None;
+                }
+            }
+        };
+
+        let mut barriers = Vec::with_capacity(copies.len());
+        let mut kept = Vec::with_capacity(copies.len() * 2);
+        // SAFETY: `list` is open; source upload and destination default buffers are kept until `fence_done`.
+        unsafe {
+            for (upload, card, ranges) in copies {
+                {
+                    let _m = crate::marks::copy(&list, "ours: strides to VRAM");
+                    for (start, end) in ranges {
+                        list.CopyBufferRegion(&card, start, &upload, start, end - start);
+                    }
+                }
+                barriers.push(transition(
+                    &card,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                ));
+                kept.push(upload);
+                kept.push(card);
+            }
+            list.ResourceBarrier(&barriers);
+            if list.Close().is_err() {
+                return None;
+            }
+        }
+        let cmd: ID3D12CommandList = list.cast().ok()?;
+        COPIERS.lock().unwrap_or_else(|e| e.into_inner()).push_back(Copier {
+            allocator,
+            list,
+            fence_done,
+            kept,
+            device: dev_key,
+        });
+        Some(cmd)
+    }
+}
+
+fn prepend_strides_copy(lists: &mut Vec<Option<ID3D12CommandList>>, firsts: &mut [usize], copy_list: Option<ID3D12CommandList>) {
+    if let Some(copy_list) = copy_list {
+        lists.insert(0, Some(copy_list));
+        for first in firsts.iter_mut().skip(1) {
+            *first += 1;
         }
     }
 }

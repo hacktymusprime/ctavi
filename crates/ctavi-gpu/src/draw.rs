@@ -1082,18 +1082,40 @@ fn heap_spread() -> bool {
     *ON.get_or_init(|| std::env::var_os("CTAVI_HEAP_SPREAD").is_none_or(|v| v != "0"))
 }
 
-/// The host copy and range the buffer view of each of a heap's slots reads
-/// ([`State::heap_buffers`]), by slot.
-struct HeapRanges<T> {
-    /// Index into `dense` per slot (`u32::MAX` = empty).
-    index: Vec<u32>,
-    /// Tightly packed `(slot, (T, from, to))` for active slots only.
+const HEAP_ROUND_BUCKETS: usize = HEAP_ROUND as usize;
+
+struct RangeBucket<T> {
     dense: Vec<(u32, (T, u64, u64))>,
+    merged: Vec<(usize, T, u64, u64)>,
+    dirty: bool,
+}
+
+impl<T> Default for RangeBucket<T> {
+    fn default() -> Self {
+        Self {
+            dense: Vec::new(),
+            merged: Vec::new(),
+            dirty: false,
+        }
+    }
+}
+
+/// The host copy and range the buffer view of each of a heap's slots reads
+/// ([`State::heap_buffers`]), partitioned by `slot % HEAP_ROUND` so rotating
+/// sweeps drop a part in one clear and cache per-bucket coalesced spans across
+/// passes.
+struct HeapRanges<T> {
+    /// Local index into `buckets[slot % HEAP_ROUND].dense` per slot (`u32::MAX` = empty).
+    index: Vec<u32>,
+    buckets: [RangeBucket<T>; HEAP_ROUND_BUCKETS],
 }
 
 impl<T> Default for HeapRanges<T> {
     fn default() -> Self {
-        Self { index: Vec::new(), dense: Vec::new() }
+        Self {
+            index: Vec::new(),
+            buckets: std::array::from_fn(|_| RangeBucket::default()),
+        }
     }
 }
 
@@ -1110,7 +1132,11 @@ pub(crate) struct BufferSweep {
 impl<T> HeapRanges<T> {
     fn clear(&mut self) {
         self.index.fill(u32::MAX);
-        self.dense.clear();
+        for bucket in &mut self.buckets {
+            bucket.dense.clear();
+            bucket.merged.clear();
+            bucket.dirty = false;
+        }
     }
 
     fn remove(&mut self, slot: usize) {
@@ -1122,11 +1148,13 @@ impl<T> HeapRanges<T> {
             return;
         }
         self.index[slot] = u32::MAX;
+        let bucket = &mut self.buckets[slot % HEAP_ROUND_BUCKETS];
         let idx = idx as usize;
-        self.dense.swap_remove(idx);
-        if let Some((moved_slot, _)) = self.dense.get(idx) {
+        bucket.dense.swap_remove(idx);
+        if let Some((moved_slot, _)) = bucket.dense.get(idx) {
             self.index[*moved_slot as usize] = idx as u32;
         }
+        bucket.dirty = true;
     }
 
     fn set(&mut self, slot: u32, range: Option<(T, u64, u64)>) {
@@ -1138,18 +1166,31 @@ impl<T> HeapRanges<T> {
         if slot_idx >= self.index.len() {
             self.index.resize(slot_idx + 1, u32::MAX);
         }
+        let bucket = &mut self.buckets[slot_idx % HEAP_ROUND_BUCKETS];
         let idx = self.index[slot_idx];
         if idx == u32::MAX {
-            self.index[slot_idx] = self.dense.len() as u32;
-            self.dense.push((slot, range));
+            self.index[slot_idx] = bucket.dense.len() as u32;
+            bucket.dense.push((slot, range));
         } else {
-            self.dense[idx as usize].1 = range;
+            bucket.dense[idx as usize].1 = range;
         }
+        bucket.dirty = true;
     }
 
     /// Forgets the slots of one of `parts` parts
     /// (`HostHeap::buffer_slots_of`).
     fn forget_part(&mut self, part: u32, parts: u32) {
+        if parts as usize == HEAP_ROUND_BUCKETS {
+            if let Some(bucket) = self.buckets.get_mut(part as usize) {
+                for &(slot, _) in &bucket.dense {
+                    self.index[slot as usize] = u32::MAX;
+                }
+                bucket.dense.clear();
+                bucket.merged.clear();
+                bucket.dirty = false;
+            }
+            return;
+        }
         let mut slot = part as usize;
         let step = parts as usize;
         while slot < self.index.len() {
@@ -1159,7 +1200,45 @@ impl<T> HeapRanges<T> {
     }
 
     fn ranges(&self) -> impl Iterator<Item = &(T, u64, u64)> {
-        self.dense.iter().map(|(_, r)| r)
+        self.buckets.iter().flat_map(|b| b.dense.iter().map(|(_, r)| r))
+    }
+
+    fn merge_into(&mut self, key_of: impl Fn(&T) -> usize, spans: &mut crate::host::ByCopy<(T, u64, u64)>) -> u32
+    where
+        T: Clone,
+    {
+        let mut views = 0u32;
+        let mut local_index: std::collections::HashMap<usize, usize, std::hash::BuildHasherDefault<crate::host::AddressHash>> =
+            Default::default();
+        for bucket in &mut self.buckets {
+            views += bucket.dense.len() as u32;
+            if bucket.dirty {
+                bucket.merged.clear();
+                local_index.clear();
+                for (_, (item, from, to)) in &bucket.dense {
+                    let key = key_of(item);
+                    match local_index.get(&key).copied() {
+                        Some(pos) => {
+                            let entry = &mut bucket.merged[pos];
+                            entry.2 = entry.2.min(*from);
+                            entry.3 = entry.3.max(*to);
+                        }
+                        None => {
+                            let pos = bucket.merged.len();
+                            local_index.insert(key, pos);
+                            bucket.merged.push((key, item.clone(), *from, *to));
+                        }
+                    }
+                }
+                bucket.dirty = false;
+            }
+            for (key, item, from, to) in &bucket.merged {
+                let span = spans.entry(*key).or_insert_with(|| (item.clone(), *from, *to));
+                span.1 = span.1.min(*from);
+                span.2 = span.2.max(*to);
+            }
+        }
+        views
     }
 
     #[cfg(test)]
@@ -1169,7 +1248,13 @@ impl<T> HeapRanges<T> {
 
     /// The slots whose kept copy `f` picks.
     fn slots_where(&self, f: impl Fn(&T) -> bool) -> Vec<u32> {
-        let mut slots: Vec<u32> = self.dense.iter().filter(|(_, (copy, ..))| f(copy)).map(|&(slot, _)| slot).collect();
+        let mut slots: Vec<u32> = self
+            .buckets
+            .iter()
+            .flat_map(|b| b.dense.iter())
+            .filter(|(_, (copy, ..))| f(copy))
+            .map(|&(slot, _)| slot)
+            .collect();
         // (`dense` is in no order once a slot was removed.)
         slots.sort_unstable();
         slots
@@ -1220,6 +1305,34 @@ mod heap_range_tests {
         // Part 1 of 4 is 1, 5, 9: the pass looks at those anyway.
         ranges.forget_part(1, 4);
         assert!(ranges.slots_where(|&taken| taken).is_empty());
+    }
+
+    #[test]
+    fn bucketed_merged_spans_match_raw_slot_reduction() {
+        let mut ranges = HeapRanges::default();
+        for slot in 0..256u32 {
+            let key = (slot % 19) as usize;
+            ranges.set(slot, Some((key, u64::from(slot) * 10, u64::from(slot) * 10 + 25)));
+        }
+        ranges.forget_part(3, HEAP_ROUND as u32);
+        ranges.set(3, Some((1, 5, 99)));
+        ranges.set(20, None);
+        ranges.set(39, Some((2, 1000, 1200)));
+
+        let mut merged: crate::host::ByCopy<(usize, u64, u64)> = Default::default();
+        let views = ranges.merge_into(|&k| k, &mut merged);
+
+        let mut raw: crate::host::ByCopy<(usize, u64, u64)> = Default::default();
+        let mut raw_count = 0u32;
+        for &(k, from, to) in ranges.ranges() {
+            raw_count += 1;
+            let entry = raw.entry(k).or_insert((k, from, to));
+            entry.1 = entry.1.min(from);
+            entry.2 = entry.2.max(to);
+        }
+
+        assert_eq!(views, raw_count);
+        assert_eq!(merged, raw);
     }
 
     /// The spans of 4,400 copies from the ranges of 72,000 slots, as a pass
@@ -2202,21 +2315,15 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // Per host copy, the span its picked views cover.
     let mut spans: crate::host::ByCopy<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
         std::collections::HashMap::with_capacity_and_hasher(*last_spans, Default::default());
-    let mut views = 0u32;
-    let measured = crate::winreads::on();
-    for (shadow, from, to) in ranges.ranges() {
-        views += 1;
-        // Each view shaders may pick (whether one does is not known): `crate::winreads`' wide.
-        if measured {
+    let views = ranges.merge_into(|shadow| std::sync::Arc::as_ptr(shadow) as usize, &mut spans);
+    if crate::winreads::on() {
+        for (shadow, from, to) in ranges.ranges() {
+            // Each view shaders may pick (whether one does is not known): `crate::winreads`' wide.
             crate::winreads::read(shadow, *from, to - from, crate::winreads::Kind::Wide);
         }
-        let key = std::sync::Arc::as_ptr(shadow) as usize;
-        let span = spans.entry(key).or_insert_with(|| {
-            crate::shadow::heap_used(shadow);
-            (shadow.clone(), *from, *to)
-        });
-        span.1 = span.1.min(*from);
-        span.2 = span.2.max(*to);
+    }
+    for (shadow, ..) in spans.values() {
+        crate::shadow::heap_used(shadow);
     }
     let copies = spans.len();
     *last_spans = copies;
