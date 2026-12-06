@@ -139,6 +139,9 @@ enum DeadRtKind {
     /// `CS_Primary_GatherCopy`: primary probe gather/copy (opt-in skip via
     /// `CTAVI_RT_SKIP_GATHER_COPY=1`).
     PrimaryGatherCopy,
+    /// `CS_RaytraceShadows*`: traces shadow rays and only stores into the shadow
+    /// mask UAV on committed hits (always zero writes under `CTAVI_BVH_MISS=1`).
+    RaytraceShadows,
 }
 
 fn dead_rt_kind(container: &[u8]) -> Option<DeadRtKind> {
@@ -147,6 +150,8 @@ fn dead_rt_kind(container: &[u8]) -> Option<DeadRtKind> {
         Some(DeadRtKind::Skin)
     } else if has(b"CSGenerateHairVB") {
         Some(DeadRtKind::Hair)
+    } else if has(b"CS_RaytraceShadows") {
+        Some(DeadRtKind::RaytraceShadows)
     } else if has(b"CS_ScreenProbes_TraceRays")
         && has(b"_BVH")
         && !has(b"Voxels")
@@ -238,6 +243,9 @@ fn dead_rt_left_out(shaders: &[Arc<Shader>], policy: DeadRtPolicy) -> Option<&'s
             }
             Some(DeadRtKind::PrimaryGatherCopy) if policy.skip_gather_copy => {
                 return Some("primary probe gather-copy pass without BVH, left out");
+            }
+            Some(DeadRtKind::RaytraceShadows) if policy.skip_dead => {
+                return Some("ray-tracing shadow pass without BVH, left out");
             }
             _ => {}
         }
@@ -3180,6 +3188,15 @@ mod tests {
             dead_rt_kind(b"..\0CS_Primary_GatherCopy_00112233_Wrapped\0.."),
             Some(DeadRtKind::PrimaryGatherCopy)
         );
+        // RaytraceShadows variants only write UAVs on committed hits.
+        assert_eq!(
+            dead_rt_kind(b"..\0CS_RaytraceShadows_Mixed_0873f80dd84a3c5c\0.."),
+            Some(DeadRtKind::RaytraceShadows)
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0CS_RaytraceShadows_Shared_51ada146938b49a2\0.."),
+            Some(DeadRtKind::RaytraceShadows)
+        );
     }
 
     #[test]
@@ -3286,6 +3303,13 @@ mod tests {
             skip_dead_only,
         );
         assert!(rt_skin.left_out.is_some());
+
+        let rt_shadows = Pending::new_with(
+            vec![shader("compute", b"CS_RaytraceShadows_Mixed_1")],
+            None,
+            skip_dead_only,
+        );
+        assert!(rt_shadows.left_out.is_some());
 
         let probe_trace_under_skip_dead = Pending::new_with(
             vec![shader("compute", b"CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed")],

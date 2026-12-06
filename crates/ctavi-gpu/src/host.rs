@@ -4475,24 +4475,35 @@ static SPARE_CARD_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// Whether pooled [`HostList`] scratch chunks (`<= SCRATCH_CHUNK`, write-only
 /// on CPU, read repeatedly by shaders) use CPU-mapped card memory
 /// (`D3D12_HEAP_TYPE_GPU_UPLOAD`, resizable BAR; idea from upstream PR #4332
-/// by mstrmoos). On by default on discrete NVIDIA GPUs with resizable BAR and
-/// at least 12 GiB DXGI VRAM budget; set `CTAVI_SCRATCH_CARD=0` to disable
-/// or `=1` to force on any resizable-BAR adapter.
+/// by mstrmoos). Eligible with `CTAVI_SCRATCH_CARD=1` on discrete NVIDIA GPUs
+/// with resizable BAR and at least 9 GiB DXGI VRAM budget (12 GB+ class cards),
+/// or `CTAVI_SCRATCH_CARD=force` on any resizable-BAR adapter.
+fn scratch_card_eligible(
+    set: Option<&std::ffi::OsStr>,
+    discrete_nvidia: bool,
+    mapped_card: bool,
+    video_memory: Option<[u64; 4]>,
+) -> bool {
+    match set {
+        Some(v) if v == "1" => {
+            discrete_nvidia
+                && mapped_card
+                && video_memory.is_some_and(|v| v[0] >= 9 << 30)
+        }
+        Some(v) if v == "force" => mapped_card,
+        _ => false,
+    }
+}
+
 pub(crate) fn scratch_card(host: &Host) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        // Off until a run of ours checks it (#198; measured only in a combined build):
-        // `=1` turns it on for discrete NVIDIA cards with resizable BAR and at least
-        // 12 GiB, `=force` on any resizable-BAR adapter.
-        let on = match std::env::var_os("CTAVI_SCRATCH_CARD") {
-            Some(v) if v == "1" => {
-                host.discrete_nvidia()
-                    && host.mapped_card_memory()
-                    && host.video_memory().is_some_and(|v| v[0] >= 12 << 30)
-            }
-            Some(v) if v == "force" => host.mapped_card_memory(),
-            _ => false,
-        };
+        let on = scratch_card_eligible(
+            std::env::var_os("CTAVI_SCRATCH_CARD").as_deref(),
+            host.discrete_nvidia(),
+            host.mapped_card_memory(),
+            host.video_memory(),
+        );
         if on {
             let budget_mb = host.video_memory().map_or(0, |v| v[0] >> 20);
             tracing::info!(
@@ -4503,6 +4514,27 @@ pub(crate) fn scratch_card(host: &Host) -> bool {
         }
         on
     })
+}
+
+#[cfg(test)]
+mod scratch_card_tests {
+    use super::scratch_card_eligible;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn scratch_card_accepts_12gb_class_nvidia_rebar_budgets() {
+        let s = OsStr::new;
+        let rtx_4070_ti_budget = Some([10_337 << 20, 9_426 << 20, 0, 0]);
+        let rtx_3060_8gb_budget = Some([7_200 << 20, 4_000 << 20, 0, 0]);
+        assert!(scratch_card_eligible(Some(s("1")), true, true, rtx_4070_ti_budget));
+        assert!(!scratch_card_eligible(Some(s("1")), true, true, rtx_3060_8gb_budget));
+        assert!(!scratch_card_eligible(Some(s("1")), true, false, rtx_4070_ti_budget));
+        assert!(!scratch_card_eligible(Some(s("1")), false, true, rtx_4070_ti_budget));
+        assert!(!scratch_card_eligible(Some(s("0")), true, true, rtx_4070_ti_budget));
+        assert!(!scratch_card_eligible(None, true, true, rtx_4070_ti_budget));
+        assert!(scratch_card_eligible(Some(s("force")), false, true, rtx_3060_8gb_budget));
+        assert!(!scratch_card_eligible(Some(s("force")), false, false, rtx_3060_8gb_budget));
+    }
 }
 
 /// Whether pooled [`HostList`] scratch chunks (`<= SCRATCH_CHUNK`) use CPU
@@ -4609,6 +4641,14 @@ fn take_chunk_kind(host: &Host, size: u64, wb: bool, shared: bool, card_ok: bool
 /// (`GPU_UPLOAD`); returns `None` when BAR allocation fails so callers can
 /// fall back to [`SPARE`] reuse before allocating a fresh upload buffer.
 fn new_card_chunk(host: &Host, size: u64) -> Option<Chunk> {
+    // Preserve 256 MiB DXGI budget headroom so BAR list scratch falls back cleanly
+    // to PC upload memory under tight VRAM pressure.
+    if host
+        .video_memory()
+        .is_some_and(|[budget, used, ..]| budget > 0 && used.saturating_add(size) > budget.saturating_sub(256 << 20))
+    {
+        return None;
+    }
     let (buffer, data) = host.mapped_card_buffer(size, false)?;
     name(&buffer, || "list card scratch".into());
     // SAFETY: a live buffer.

@@ -111,7 +111,12 @@ const SETTINGS: &[(&str, &str)] = &[
     // flights, RTX 5070, 2026-12-02, four runs: 15.8-16.3 fps against 15.7-16.0, commit 2.7-2.9 GB
     // and shared-with-card 1.9-2.3 GB lower, flicker counts no higher, recordings clean. #94
     // (96 GB PC) had 12.2 GB of these buffers in shared memory.
-    ("CTAVI_PAGE_BUFFERS", "3"),
+    // Page buffers mode 4: mode 3 plus hot 64 KiB window pages promoted to card VRAM.
+    ("CTAVI_PAGE_BUFFERS", "4"),
+    // Retire unused whole-VRAM startup windows after 10 s so hot pages can use the room.
+    ("CTAVI_CARD_WINDOWS_IDLE_MS", "10000"),
+    // Keep list scratch (t252 table_lists, indirect args) in ReBAR GPU_UPLOAD on 12 GB+ NVIDIA cards.
+    ("CTAVI_SCRATCH_CARD", "1"),
     // Write-watch askings of one submission joined over the gap their measured cost gives, not a
     // fixed 512 KiB (only how ranges are grouped, not what is asked). City flights, RTX 5070,
     // 2026-12-02, three each: 15.89/16.45/15.80 fps against 15.56/16.04/15.77, the submitting
@@ -170,6 +175,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("CTAVI_SPANS_QUICK", "1"),
     ("CTAVI_SYNC_FINE", "1"),
     ("CTAVI_HEAP_SYNC_AT_SUBMIT", "1"),
+    // Skip clean no-op buffer refreshes before queuing them into submission batches.
+    ("CTAVI_REFRESH_ADD_SIFT", "1"),
     // Light without the title's ray tracing
     ("CTAVI_AMBIENT", "0.8"),
     ("CTAVI_AMBIENT_AIR", "1"),

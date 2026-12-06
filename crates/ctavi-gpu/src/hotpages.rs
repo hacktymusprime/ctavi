@@ -166,11 +166,23 @@ pub(crate) fn room_tiles(hot: u64, spare: u64, memory: Option<[u64; 4]>, no_room
     room.min(cap)
 }
 
-/// Whether the texture queue says it has no room (`crate::resource::room_terms`, as its line in
-/// the log weighs it).
+/// Whether the texture queue actually lacks VRAM room and hot pages must shed:
+/// compares weighed texture/target use against `effective.max(budget - headroom)`
+/// (in MiB, matching [`crate::resource::room_terms`]) so an intentionally lower
+/// `CTAVI_TEXTURE_ROOM_PERCENT` reserve does not keep hot pages at zero while
+/// budget headroom remains, while still shedding when textures approach budget.
+fn textures_wait_terms(terms: [u64; 8], headroom_bytes: u64) -> bool {
+    let [budget_mb, used_mb, blocks_mb, buffers_mb, targets_mb, _, effective_mb, _] = terms;
+    let headroom_mb = headroom_bytes >> 20;
+    let wait_line_mb = effective_mb.max(budget_mb.saturating_sub(headroom_mb));
+    let weighed_mb = used_mb.saturating_sub(blocks_mb) + buffers_mb + targets_mb;
+    weighed_mb >= wait_line_mb
+        || !crate::resource::card_copy_fits(budget_mb << 20, used_mb << 20, 0)
+}
+
 fn textures_wait(memory: Option<[u64; 4]>) -> bool {
     match crate::resource::room_terms(memory) {
-        Some([_, used, blocks, buffers, targets, _, effective, _]) => used.saturating_sub(blocks) + buffers + targets >= effective,
+        Some(terms) => textures_wait_terms(terms, headroom()),
         None => memory.is_some_and(|[budget, used, ..]| !crate::resource::card_copy_fits(budget, used, 0)),
     }
 }
@@ -374,5 +386,16 @@ mod tests {
         // The texture queue waits: the shed step fewer, wherever the line is.
         assert_eq!(room_tiles(2000, 0, memory(10_800, 5_000), true, cap, headroom, shed), 976);
         assert_eq!(room_tiles(500, 0, memory(10_800, 5_000), true, cap, headroom, shed), 0);
+    }
+
+    #[test]
+    fn textures_wait_terms_uses_hotpages_headroom_over_lowered_texture_line() {
+        // 12 GB budget (10,332 MiB), 85% texture line (8,526 MiB after face headroom),
+        // 500 MiB hotpages headroom (9,832 MiB): weighed 9,030 MiB still leaves room
+        // for hot pages until weighed reaches 9,832 MiB or card_copy_fits fails.
+        let headroom = 500 * (1 << 20);
+        assert!(!textures_wait_terms([10_332, 9_426, 488, 0, 92, 8_782, 8_526, 2_308], headroom));
+        assert!(textures_wait_terms([10_332, 10_200, 488, 0, 92, 8_782, 8_526, 2_308], headroom));
+        assert!(textures_wait_terms([10_332, 10_150, 0, 0, 0, 8_782, 8_526, 2_308], headroom));
     }
 }
