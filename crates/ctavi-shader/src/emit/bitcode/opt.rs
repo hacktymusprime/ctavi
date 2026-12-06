@@ -929,6 +929,66 @@ impl Module {
         }
     }
 
+    /// Bitmask of bits in `v` (within `bits <= 64`) that might be `1`.
+    /// Every cleared bit in the returned mask is guaranteed to be `0`.
+    fn may_be_one(&self, v: V, bits: u32, depth: u32) -> u64 {
+        if bits == 0 || bits > 64 {
+            return u64::MAX;
+        }
+        let all = mask(bits);
+        if let Some((_, k)) = self.int_k(v) {
+            return k & all;
+        }
+        if depth >= 8 {
+            return all;
+        }
+        let V::Inst(j) = v else {
+            return all;
+        };
+        match self.insts[j as usize].op {
+            Op::Cast(Cast::ZExt, src) => self
+                .int_bits(self.type_of(src))
+                .filter(|&sb| sb <= bits)
+                .map_or(all, |sb| self.may_be_one(src, sb, depth + 1) & all),
+            Op::Cast(Cast::Trunc, src) => self
+                .int_bits(self.type_of(src))
+                .filter(|&sb| sb <= 64)
+                .map_or(all, |sb| self.may_be_one(src, sb, depth + 1) & all),
+            Op::Bin(Bin::And, x, y) => {
+                self.may_be_one(x, bits, depth + 1) & self.may_be_one(y, bits, depth + 1)
+            }
+            Op::Bin(Bin::Or | Bin::Xor, x, y) => {
+                (self.may_be_one(x, bits, depth + 1) | self.may_be_one(y, bits, depth + 1)) & all
+            }
+            Op::Bin(Bin::Shl, x, y) => self
+                .int_k(y)
+                .filter(|&(_, s)| s < u64::from(bits))
+                .map_or(all, |(_, s)| (self.may_be_one(x, bits, depth + 1) << s) & all),
+            Op::Bin(Bin::LShr, x, y) => self
+                .int_k(y)
+                .filter(|&(_, s)| s < u64::from(bits))
+                .map_or(all, |(_, s)| (self.may_be_one(x, bits, depth + 1) & all) >> s),
+            Op::Bin(Bin::URem, _, y) => match self.int_k(y) {
+                Some((_, 1)) => 0,
+                Some((_, c)) if c > 1 => {
+                    let max_rem = c - 1;
+                    (!0u64 >> max_rem.leading_zeros()) & all
+                }
+                _ => all,
+            },
+            Op::Select(_, t, f) => {
+                (self.may_be_one(t, bits, depth + 1) | self.may_be_one(f, bits, depth + 1)) & all
+            }
+            _ => all,
+        }
+    }
+
+    /// True if `v` is an instruction `Op::Bin(op, x, y)` containing `needle`.
+    fn bin_contains(&self, v: V, op: Bin, needle: V) -> bool {
+        let V::Inst(j) = v else { return false };
+        matches!(self.insts[j as usize].op, Op::Bin(got, x, y) if got == op && (x == needle || y == needle))
+    }
+
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
@@ -1119,12 +1179,26 @@ impl Module {
                         None
                     }
                     Bin::And => {
+                        if self.bin_contains(b, Bin::Or, a) {
+                            return Some(a);
+                        }
+                        if self.bin_contains(a, Bin::Or, b) {
+                            return Some(b);
+                        }
+                        if bits <= 64
+                            && (self.may_be_one(a, bits, 0) & self.may_be_one(b, bits, 0)) == 0
+                        {
+                            return Some(self.k(ty, bits, 0));
+                        }
                         let const_pair = match (ka, kb) {
                             (None, Some(c2)) => Some((a, c2)),
                             (Some(c2), None) => Some((b, c2)),
                             _ => None,
                         };
                         if let Some((other, c2)) = const_pair {
+                            if bits <= 64 && (self.may_be_one(other, bits, 0) & !c2 & all) == 0 {
+                                return Some(other);
+                            }
                             if let Some((x, c1)) = self.bin_with_const(other, Bin::And) {
                                 let c = c1 & c2;
                                 if c == 0 {
@@ -1149,56 +1223,156 @@ impl Module {
                                     self.k(ty, bits, 0)
                                 });
                             }
+                            if bits <= 64
+                                && let V::Inst(j) = other
+                            {
+                                match self.insts[j as usize].op {
+                                    Op::Bin(Bin::Or | Bin::Xor, x, y) => {
+                                        let ck = self.k(ty, bits, c2);
+                                        if (self.may_be_one(x, bits, 0) & c2) == 0 {
+                                            self.insts[i as usize].op = Op::Bin(Bin::And, y, ck);
+                                            *changed = true;
+                                            return None;
+                                        }
+                                        if (self.may_be_one(y, bits, 0) & c2) == 0 {
+                                            self.insts[i as usize].op = Op::Bin(Bin::And, x, ck);
+                                            *changed = true;
+                                            return None;
+                                        }
+                                    }
+                                    Op::Bin(Bin::Add, x, y) if c2 != 0 => {
+                                        let low_mask = !0u64 >> c2.leading_zeros();
+                                        if let Some((_, c1)) = self.int_k(y)
+                                            && (c1 & low_mask) == 0
+                                        {
+                                            let ck = self.k(ty, bits, c2);
+                                            self.insts[i as usize].op = Op::Bin(Bin::And, x, ck);
+                                            *changed = true;
+                                            return None;
+                                        }
+                                        if let Some((_, c1)) = self.int_k(x)
+                                            && (c1 & low_mask) == 0
+                                        {
+                                            let ck = self.k(ty, bits, c2);
+                                            self.insts[i as usize].op = Op::Bin(Bin::And, y, ck);
+                                            *changed = true;
+                                            return None;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                         None
                     }
                     Bin::Or => {
+                        if self.bin_contains(b, Bin::And, a) {
+                            return Some(a);
+                        }
+                        if self.bin_contains(a, Bin::And, b) {
+                            return Some(b);
+                        }
                         let const_pair = match (ka, kb) {
                             (None, Some(c2)) => Some((a, c2)),
                             (Some(c2), None) => Some((b, c2)),
                             _ => None,
                         };
-                        if let Some((other, c2)) = const_pair
-                            && let Some((x, c1)) = self.bin_with_const(other, Bin::Or)
-                        {
-                            let c = (c1 | c2) & all;
-                            if c == all {
-                                return Some(self.k(ty, bits, all));
+                        if let Some((other, c2)) = const_pair {
+                            if bits <= 64 && (self.may_be_one(other, bits, 0) & !c2 & all) == 0 {
+                                return Some(self.k(ty, bits, c2));
                             }
-                            if c == c1 {
-                                return Some(other);
+                            if let Some((x, c1)) = self.bin_with_const(other, Bin::Or) {
+                                let c = (c1 | c2) & all;
+                                if c == all {
+                                    return Some(self.k(ty, bits, all));
+                                }
+                                if c == c1 {
+                                    return Some(other);
+                                }
+                                let ck = self.k(ty, bits, c);
+                                self.insts[i as usize].op = Op::Bin(Bin::Or, x, ck);
+                                *changed = true;
+                                return None;
                             }
-                            let ck = self.k(ty, bits, c);
-                            self.insts[i as usize].op = Op::Bin(Bin::Or, x, ck);
-                            *changed = true;
-                            return None;
+                            // `((x & c1) | c2) => x | c2` when every cleared bit is overwritten by `c2`.
+                            if bits <= 64
+                                && let Some((x, c1)) = self.bin_with_const(other, Bin::And)
+                                && (self.may_be_one(x, bits, 0) & !c1 & !c2 & all) == 0
+                            {
+                                let ck = self.k(ty, bits, c2);
+                                self.insts[i as usize].op = Op::Bin(Bin::Or, x, ck);
+                                *changed = true;
+                                return None;
+                            }
                         }
                         None
                     }
                     Bin::Shl | Bin::LShr | Bin::AShr => {
                         if let Some(c2) = kb
                             && c2 < u64::from(bits)
-                            && let Some((x, c1)) = self.bin_with_const(a, op)
-                            && c1 < u64::from(bits)
-                            && let Some(sum) = c1.checked_add(c2)
                         {
-                            if sum < u64::from(bits) {
-                                let sk = self.k(ty, bits, sum);
-                                self.insts[i as usize].op = Op::Bin(op, x, sk);
+                            if let Some((x, c1)) = self.bin_with_const(a, op)
+                                && c1 < u64::from(bits)
+                                && let Some(sum) = c1.checked_add(c2)
+                            {
+                                if sum < u64::from(bits) {
+                                    let sk = self.k(ty, bits, sum);
+                                    self.insts[i as usize].op = Op::Bin(op, x, sk);
+                                    *changed = true;
+                                    return None;
+                                }
+                                if matches!(op, Bin::Shl | Bin::LShr) {
+                                    return Some(self.k(ty, bits, 0));
+                                }
+                                let max_s = u64::from(bits - 1);
+                                if c1 == max_s {
+                                    return Some(a);
+                                }
+                                let sk = self.k(ty, bits, max_s);
+                                self.insts[i as usize].op = Op::Bin(Bin::AShr, x, sk);
                                 *changed = true;
                                 return None;
                             }
-                            if matches!(op, Bin::Shl | Bin::LShr) {
-                                return Some(self.k(ty, bits, 0));
+                            if bits <= 64 {
+                                let may_a = self.may_be_one(a, bits, 0);
+                                let sign = 1u64 << (bits - 1);
+                                match op {
+                                    Bin::Shl => {
+                                        if ((may_a << c2) & all) == 0 {
+                                            return Some(self.k(ty, bits, 0));
+                                        }
+                                        if let Some((x, c1)) = self.bin_with_const(a, Bin::And)
+                                            && (((self.may_be_one(x, bits, 0) & !c1) << c2) & all)
+                                                == 0
+                                        {
+                                            self.insts[i as usize].op = Op::Bin(Bin::Shl, x, b);
+                                            *changed = true;
+                                            return None;
+                                        }
+                                    }
+                                    Bin::LShr => {
+                                        if (may_a >> c2) == 0 {
+                                            return Some(self.k(ty, bits, 0));
+                                        }
+                                        if let Some((x, c1)) = self.bin_with_const(a, Bin::And)
+                                            && ((self.may_be_one(x, bits, 0) & !c1) >> c2) == 0
+                                        {
+                                            self.insts[i as usize].op = Op::Bin(Bin::LShr, x, b);
+                                            *changed = true;
+                                            return None;
+                                        }
+                                    }
+                                    Bin::AShr if (may_a & sign) == 0 => {
+                                        if (may_a >> c2) == 0 {
+                                            return Some(self.k(ty, bits, 0));
+                                        }
+                                        self.insts[i as usize].op = Op::Bin(Bin::LShr, a, b);
+                                        *changed = true;
+                                        return None;
+                                    }
+                                    _ => {}
+                                }
                             }
-                            let max_s = u64::from(bits - 1);
-                            if c1 == max_s {
-                                return Some(a);
-                            }
-                            let sk = self.k(ty, bits, max_s);
-                            self.insts[i as usize].op = Op::Bin(Bin::AShr, x, sk);
-                            *changed = true;
-                            return None;
                         }
                         None
                     }
@@ -1314,6 +1488,67 @@ impl Module {
                         (true, false) => Some(c),
                         (false, true) => self.negate_bool_in_place(i, c, changed),
                     };
+                }
+                if let Some(bits) = self.int_bits(self.type_of(a))
+                    && bits <= 64
+                {
+                    let sign = 1u64 << (bits - 1);
+                    if let Some((_, k)) = self.int_k(b) {
+                        let may_a = self.may_be_one(a, bits, 0);
+                        let non_neg = bits > 1 && (may_a & sign) == 0 && (k & sign) == 0;
+                        let known = match p {
+                            pred::EQ if (k & !may_a) != 0 => Some(false),
+                            pred::NE if (k & !may_a) != 0 => Some(true),
+                            pred::IUGT => (may_a <= k).then_some(false),
+                            pred::IUGE => {
+                                (k == 0).then_some(true).or_else(|| (may_a < k).then_some(false))
+                            }
+                            pred::IULT => {
+                                (k == 0).then_some(false).or_else(|| (may_a < k).then_some(true))
+                            }
+                            pred::IULE => (may_a <= k).then_some(true),
+                            pred::SGT if non_neg => (may_a <= k).then_some(false),
+                            pred::SGE if non_neg => {
+                                (k == 0).then_some(true).or_else(|| (may_a < k).then_some(false))
+                            }
+                            pred::SLT if non_neg => {
+                                (k == 0).then_some(false).or_else(|| (may_a < k).then_some(true))
+                            }
+                            pred::SLE if non_neg => (may_a <= k).then_some(true),
+                            _ => None,
+                        };
+                        if let Some(h) = known {
+                            return Some(self.bool(h));
+                        }
+                    }
+                    if let Some((_, k)) = self.int_k(a) {
+                        let may_b = self.may_be_one(b, bits, 0);
+                        let non_neg = bits > 1 && (may_b & sign) == 0 && (k & sign) == 0;
+                        let known = match p {
+                            pred::EQ if (k & !may_b) != 0 => Some(false),
+                            pred::NE if (k & !may_b) != 0 => Some(true),
+                            pred::IULT => (may_b <= k).then_some(false),
+                            pred::IULE => {
+                                (k == 0).then_some(true).or_else(|| (may_b < k).then_some(false))
+                            }
+                            pred::IUGT => {
+                                (k == 0).then_some(false).or_else(|| (may_b < k).then_some(true))
+                            }
+                            pred::IUGE => (may_b <= k).then_some(true),
+                            pred::SLT if non_neg => (may_b <= k).then_some(false),
+                            pred::SLE if non_neg => {
+                                (k == 0).then_some(true).or_else(|| (may_b < k).then_some(false))
+                            }
+                            pred::SGT if non_neg => {
+                                (k == 0).then_some(false).or_else(|| (may_b < k).then_some(true))
+                            }
+                            pred::SGE if non_neg => (may_b <= k).then_some(true),
+                            _ => None,
+                        };
+                        if let Some(h) = known {
+                            return Some(self.bool(h));
+                        }
+                    }
                 }
                 None
             }
@@ -8330,5 +8565,224 @@ mod tests {
             ]
         );
         k.m.write();
+    }
+
+    #[test]
+    fn bit_masks_and_absorption_simplify() {
+        let build = || {
+            let mut k = kit();
+            let (k0, k1, k2, k3, k7, k8, k16, kff, kff00) = (
+                k.m.i32(0),
+                k.m.i32(1),
+                k.m.i32(2),
+                k.m.i32(3),
+                k.m.i32(7),
+                k.m.i32(8),
+                k.m.i32(16),
+                k.m.i32(0xff),
+                k.m.i32(0xff00),
+            );
+            let x = k.m.call(k.b, k.reads, vec![k0, k0]);
+            let y = k.m.call(k.b, k.reads, vec![k0, k1]);
+
+            // 1. Absorption: `x & (x | y) => x` and `x | (x & y) => x`.
+            let or_xy = k.m.bin(k.b, Bin::Or, x, y);
+            let abs_and = k.m.bin(k.b, Bin::And, x, or_xy);
+            let and_xy = k.m.bin(k.b, Bin::And, x, y);
+            let abs_or = k.m.bin(k.b, Bin::Or, x, and_xy);
+
+            let (k24, k256, kffff, kffffff) = (
+                k.m.i32(24),
+                k.m.i32(256),
+                k.m.i32(0xffff),
+                k.m.i32(0xff_ffff),
+            );
+            // 2. Masked Or / Add / Shift folding via `may_be_one`.
+            let low = k.m.bin(k.b, Bin::And, x, k7);
+            let hi_y = k.m.bin(k.b, Bin::Shl, y, k8);
+            let packed = k.m.bin(k.b, Bin::Or, low, hi_y);
+            let unpacked_low = k.m.bin(k.b, Bin::And, packed, k7); // => low, dropping `packed`
+            let add_hi = k.m.bin(k.b, Bin::Add, low, k256);
+            let add_masked = k.m.bin(k.b, Bin::And, add_hi, kff); // => low
+            let cleared = k.m.bin(k.b, Bin::LShr, low, k3); // => 0
+            let redundant_mask = k.m.bin(k.b, Bin::And, low, kff); // => low
+            let over_or = k.m.bin(k.b, Bin::Or, low, k7); // => 7
+            let low16 = k.m.bin(k.b, Bin::And, x, kffff);
+            let bfi_prep = k.m.bin(k.b, Bin::And, low16, kff00);
+            let bfi = k.m.bin(k.b, Bin::Or, bfi_prep, kff); // => low16 | 0xff
+            let shl_drop = k.m.bin(k.b, Bin::And, y, kffffff);
+            let shl_24 = k.m.bin(k.b, Bin::Shl, shl_drop, k24); // => y << 24 (drop mask)
+            let lshr_and = k.m.bin(k.b, Bin::And, low16, kff00);
+            let lshr_drop = k.m.bin(k.b, Bin::LShr, lshr_and, k8); // => low16 >> 8
+            let ashr_nonneg = k.m.bin(k.b, Bin::AShr, low16, k16); // => 0 (non-neg `low16`)
+
+            // 3. Impossible/tautological integer compares via `may_be_one`.
+            let cmp_eq_bad = k.m.cmp(k.b, pred::EQ, low, k8); // false (bit 3 impossible)
+            let cmp_lt_always = k.m.cmp(k.b, pred::IULT, low, k8); // true (`low <= 7 < 8`)
+            let cmp_sgt_never = k.m.cmp(k.b, pred::SGT, low, k7); // false
+            let cmp_zero = k.m.cmp(k.b, pred::EQ, low, k0); // negative control (0 is possible!)
+
+            let i32t = k.m.int(32);
+            let b2i = |m: &mut Module, blk: usize, c: V| m.cast(blk, Cast::ZExt, c, i32t);
+            let z0 = b2i(&mut k.m, k.b, cmp_eq_bad);
+            let z1 = b2i(&mut k.m, k.b, cmp_lt_always);
+            let z2 = b2i(&mut k.m, k.b, cmp_sgt_never);
+            let z3 = b2i(&mut k.m, k.b, cmp_zero);
+            let vals = [
+                abs_and,
+                abs_or,
+                unpacked_low,
+                add_masked,
+                cleared,
+                redundant_mask,
+                over_or,
+                bfi,
+                shl_24,
+                lshr_drop,
+                ashr_nonneg,
+                z0,
+                z1,
+                z2,
+                z3,
+                k1,
+            ];
+            for (idx, v) in vals.into_iter().enumerate() {
+                let slot = k.m.i32(idx as u32);
+                k.m.call(k.b, k.writes, vec![v, slot]);
+            }
+            k.m.terminate(k.b, Term::Ret);
+            (k, (x, low, k0, k1, k2, k3, k7))
+        };
+
+        let (before, _) = build();
+        let (mut k, (x, low, k0, k1, k2, k3, k7)) = build();
+        k.m.optimise(DEAD | FOLD | REUSE);
+        k.m.write();
+        assert_eq!(stores(&k.m, k.b)[..4], [[x, k0], [x, k1], [low, k2], [low, k3]]);
+        assert_eq!(
+            stores(&k.m, k.b)[4..7],
+            [[k0, k.m.i32(4)], [low, k.m.i32(5)], [k7, k.m.i32(6)]]
+        );
+        // Spot-check folded constants for `ashr_nonneg`, `cmp_eq_bad`, `cmp_lt_always`, `cmp_sgt_never`.
+        assert_eq!(stores(&k.m, k.b)[10][0], k0);
+        assert_eq!(stores(&k.m, k.b)[11][0], k0);
+        assert_eq!(stores(&k.m, k.b)[12][0], k1);
+        assert_eq!(stores(&k.m, k.b)[13][0], k0);
+        assert_ne!(stores(&k.m, k.b)[14][0], k0);
+        assert_ne!(stores(&k.m, k.b)[14][0], k1);
+
+        // Differential check against unoptimized interpreter execution across boundary inputs.
+        for (ax, ay) in [(0u32, 0u32), (7, 1), (8, 255), (0x1234_abcd, (-5i32) as u32)] {
+            assert_eq!(run(&k.m, &[ax, ay]), run(&before.m, &[ax, ay]));
+        }
+    }
+
+    #[test]
+    fn bit_masks_fuzz_differential_parity() {
+        let mut rng = 0x5EED_CAFE_BABE_1234u64;
+        for seed in 0..1500u64 {
+            let build = |s: u64| -> Module {
+                let mut r = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let mut nxt = |n: u64| -> u64 {
+                    r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    (r >> 16) % n
+                };
+                let mut k = kit();
+                let (k0, k1) = (k.m.i32(0), k.m.i32(1));
+                let x = k.m.call(k.b, k.reads, vec![k0, k0]);
+                let y = k.m.call(k.b, k.reads, vec![k0, k1]);
+                let i32t = k.m.int(32);
+                let i16t = k.m.int(16);
+                let i8t = k.m.int(8);
+                let mut vals: Vec<V> = vec![x, y];
+                let ks: Vec<V> = [
+                    0u32,
+                    1,
+                    3,
+                    7,
+                    8,
+                    15,
+                    16,
+                    24,
+                    31,
+                    0xff,
+                    0xff00,
+                    0xffff,
+                    0xff_ffff,
+                    0x8000_0000,
+                    0xffff_ff00,
+                    0xffff_ffff,
+                ]
+                .into_iter()
+                .map(|c| k.m.i32(c))
+                .collect();
+                for step in 0..24u32 {
+                    let a = vals[nxt(vals.len() as u64) as usize];
+                    let b = vals[nxt(vals.len() as u64) as usize];
+                    let kc = ks[nxt(ks.len() as u64) as usize];
+                    let pick = nxt(8);
+                    let out = match pick {
+                        0 => {
+                            let op = [Bin::And, Bin::Or, Bin::Xor, Bin::Add, Bin::Sub, Bin::Mul]
+                                [nxt(6) as usize];
+                            let rhs = if nxt(2) == 0 { b } else { kc };
+                            k.m.bin(k.b, op, a, rhs)
+                        }
+                        1 => {
+                            let op = [Bin::Shl, Bin::LShr, Bin::AShr][nxt(3) as usize];
+                            let sh = k.m.i32(nxt(32) as u32);
+                            k.m.bin(k.b, op, a, sh)
+                        }
+                        2 => {
+                            let t16 = k.m.cast(k.b, Cast::Trunc, a, i16t);
+                            let e16 = k.m.cast(k.b, Cast::ZExt, t16, i32t);
+                            k.m.bin(k.b, Bin::Add, e16, b)
+                        }
+                        3 => {
+                            let t8 = k.m.cast(k.b, Cast::Trunc, a, i8t);
+                            k.m.cast(k.b, Cast::ZExt, t8, i32t)
+                        }
+                        4 => {
+                            let rhs = if nxt(2) == 0 { b } else { kc };
+                            let p = pred::EQ + nxt(10) as u8;
+                            let c = k.m.cmp(k.b, p, a, rhs);
+                            k.m.cast(k.b, Cast::ZExt, c, i32t)
+                        }
+                        5 => {
+                            let op = [Bin::Or, Bin::Xor, Bin::And][nxt(3) as usize];
+                            let inner = k.m.bin(k.b, op, a, b);
+                            k.m.bin(k.b, Bin::And, inner, kc)
+                        }
+                        6 => {
+                            let p = pred::EQ + nxt(10) as u8;
+                            let c = k.m.cmp(k.b, p, a, kc);
+                            k.m.select(k.b, c, b, kc)
+                        }
+                        _ => {
+                            let op = [Bin::And, Bin::Or, Bin::Xor][nxt(3) as usize];
+                            k.m.bin(k.b, op, a, kc)
+                        }
+                    };
+                    let slot = k.m.i32(step);
+                    k.m.call(k.b, k.writes, vec![out, slot]);
+                    vals.push(out);
+                }
+                k.m.terminate(k.b, Term::Ret);
+                k.m
+            };
+            rng = rng.wrapping_add(1);
+            let raw = build(seed);
+            let mut opt_m = build(seed);
+            opt_m.optimise(ALL);
+            for &(ax, ay) in &[
+                (0u32, 0u32),
+                (7, 0xff00),
+                (0x8000_0001, 0x7fff_ffff),
+                (0xffff_ffff, 0x1234_5678),
+            ] {
+                assert_eq!(run(&opt_m, &[ax, ay]), run(&raw, &[ax, ay]), "seed={seed}");
+            }
+        }
+        let _ = rng;
     }
 }

@@ -160,7 +160,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("CTAVI_POOL_SMALL", "auto"),
     ("CTAVI_TABLED_REREAD", "1"),
     ("CTAVI_QUEUE_HOST_TEXTURES", "0"),
-    ("CTAVI_TEXTURE_ROOM_PERCENT", "75"),
+    ("CTAVI_TEXTURE_ROOM_PERCENT", "85"),
     ("CTAVI_DUE_INDEX", "1"),
     ("CTAVI_TEXTURE_SUPERSEDED", "1"),
     ("CTAVI_POOL_TRIM", "1"),
@@ -179,6 +179,8 @@ const SETTINGS: &[(&str, &str)] = &[
     // light from unbuilt structures: purple/magenta plants), and BVH-only passes are skipped
     ("CTAVI_BVH_MISS", "1"),
     ("CTAVI_RT_SKIP_DEAD", "1"),
+    // Clear the skipped opaque CS_RayMiss target instead of keeping stale frame bytes.
+    ("CTAVI_RAYMISS_CLEAR", "1"),
     // NaN and infinity in written colours become 0 (no black blobs spread
     // by blur and the temporal upscaler)
     ("CTAVI_NAN_SCRUB", "1"),
@@ -268,6 +270,11 @@ const SETTINGS: &[(&str, &str)] = &[
     // report: largest free run 6,143 MB, then 1,863 MB). The window held whole for the load sends
     // those reservations elsewhere. Flights 2026-12-02: 4 runs, no "no room at first", picture clean.
     ("CTAVI_DLSS_WINDOW_HOLD", "1"),
+    // Move host fence/pool sweeping onto its own worker thread (verified clean over 333s in
+    // 8840.log: submitting-thread sweep time 0.00-0.10 ms, >50 ms spikes 1.63/s -> 0.86/s).
+    ("CTAVI_SWEEP_OFF_THREAD", "1"),
+    // Batch consecutive single-half LDS accesses in Wave32 translation.
+    ("CTAVI_LDS_BATCH", "1"),
 ];
 
 /// Settings a start keeps from its surroundings; every other
@@ -3683,10 +3690,10 @@ mod tests {
         assert_eq!(get("CTAVI_NATIVE_1440P"), Some("1"));
         assert_eq!((get("CTAVI_DLSS"), get("CTAVI_DLSS_MODE")), (Some("1"), Some("quality")));
         assert_eq!(get("CTAVI_STREAMLINE_DIR"), Some(r"C:\nvidia"));
-        // frame generation off and not made ready: no swap chain of Streamline's, baseline 75% texture room
+        // frame generation off and not made ready: no swap chain of Streamline's, baseline 85% texture room
         assert!(!s.contains_key("CTAVI_FRAMEGEN") && !s.contains_key("CTAVI_FRAMEGEN_X"));
         assert!(!s.contains_key("CTAVI_FSR_FRAMEGEN") && !s.contains_key("CTAVI_FRAMEGEN_ROOM_RESERVE"));
-        assert_eq!(get("CTAVI_TEXTURE_ROOM_PERCENT"), Some("75"));
+        assert_eq!(get("CTAVI_TEXTURE_ROOM_PERCENT"), Some("85"));
         // ready, off, with a little memory held back for it, when asked
         let mut o = options();
         o.framegen_ready = true;
@@ -3828,7 +3835,7 @@ CTAVI_MENU_ULTRA=1
         // nor FSR 3 frame generation, off and not made ready
         assert!(!s.contains_key("CTAVI_FSR_FRAMEGEN") && !s.contains_key("CTAVI_FRAMEGEN_X"));
         assert!(!s.contains_key("CTAVI_FRAMEGEN_ROOM_RESERVE"));
-        assert_eq!(get("CTAVI_TEXTURE_ROOM_PERCENT"), Some("75"));
+        assert_eq!(get("CTAVI_TEXTURE_ROOM_PERCENT"), Some("85"));
         assert_eq!(get("CTAVI_MENU_FG_TYPE"), Some("auto"));
         // nor when asked: made ready without DLSS, the title's own FidelityFX check stopped the
         // game (#331, #459)
@@ -4381,7 +4388,7 @@ CTAVI_MENU_S_RES=360
         let (mut s, _) = settings(&options(), &[], Some(Path::new("x")));
         assert!(auto_switches(&mut s, &[], &options()).is_empty());
         assert!(!s.contains_key("CTAVI_PIPELINE_WORKERS"));
-        assert_eq!(s.get("CTAVI_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("75"));
+        assert_eq!(s.get("CTAVI_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("85"));
         // --set 0 beats a file's 1.
         let mut o = options();
         o.more = vec![format!("{AUTO_SWITCHES}=0")];

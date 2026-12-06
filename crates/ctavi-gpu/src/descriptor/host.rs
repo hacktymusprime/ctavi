@@ -9180,6 +9180,13 @@ impl HostHeap {
     /// [`hurry_most`] times a frame. Without it a slot written after the
     /// frame's pass waited for the next frame's: a frame or more of the old
     /// texture (or the neutral one) for draws that read the new one.
+    /// Whether `CTAVI_KEEP_SHOWN=3` hurry passes or texture residency tracking
+    /// may run on [`HostHeap::hurry_pass`].
+    #[inline]
+    pub(crate) fn hurry_active() -> bool {
+        hurry_on() || crate::resource::tex_residency_on()
+    }
+
     pub(crate) fn hurry_pass(&self, frame: u64) -> Option<std::sync::MutexGuard<'_, ()>> {
         use std::sync::atomic::Ordering::Relaxed;
         if !(hurry_on() || crate::resource::tex_residency_on()) || self.hurry.pending.load(Relaxed) == 0 {

@@ -161,7 +161,7 @@ $settings = @{
     # CTAVI_POOL_SMALL=auto, as play mode: small textures at 4 KiB in blocks of their own with a discrete NVIDIA
     # card (about 2.4 GB less on the card at the bench); other cards keep 64 KiB steps until tested
     CTAVI_PRELUDE_UPLOADS = '1'; CTAVI_SHOW_NEW_LATER = '1'; CTAVI_POOL_SMALL = 'auto'; CTAVI_TABLED_REREAD = '1'
-    CTAVI_QUEUE_HOST_TEXTURES = '0'; CTAVI_TEXTURE_ROOM_PERCENT = '75'
+    CTAVI_QUEUE_HOST_TEXTURES = '0'; CTAVI_TEXTURE_ROOM_PERCENT = '85'
     # Descriptor heaps' records
     CTAVI_HEAP_SYNC_FIRST = '1'; CTAVI_SYNC_IN_PLACE = '1'; CTAVI_SPANS_QUICK = '1'; CTAVI_SYNC_FINE = '1'
     CTAVI_HEAP_SYNC_AT_SUBMIT = '1'
@@ -170,6 +170,7 @@ $settings = @{
     CTAVI_TEXSPK_PASS_MS = '8'; CTAVI_PASSES_HOT = '1'; CTAVI_HELPER_PRIORITY = '1'
     # Light without the title's ray tracing: an estimate of indirect light and of reflections
     CTAVI_AMBIENT = '0.8'
+    CTAVI_RAYMISS_CLEAR = '1'
     # Pixel programs keep the console's early depth test
     CTAVI_EARLY_DEPTH = '1'
     # 默认跳过人脸重定位和热浪；人脸重定位的新 Wave32 路径由 PLAY_FACES_FIX 启用。

@@ -507,11 +507,12 @@ struct BakeSync {
     keep: Vec<std::sync::Arc<crate::resource::HostTexture>>,
 }
 
-/// The pixel shaders of the title's decoration bake (the title:
-/// `PS_BakeDecorations_*`), by the first 16 hex digits of their hash as the
-/// frame listings print it. They draw into a 256x256 corner of 2048x2048
-/// targets and name no texture in a table.
-pub(crate) const BAKE_PIXEL_SHADERS: [&str; 7] = [
+/// The pixel shaders of the title's decoration bake and one-time LUT integrations
+/// (including `PS_BakeDecorations_*` and env BRDF / area-light / hair-phase LUTs),
+/// by the first 16 hex digits of their hash as the frame listings print it.
+/// They draw into small targets or a corner of 2048x2048 targets and name no
+/// texture in a table.
+pub(crate) const BAKE_PIXEL_SHADERS: [&str; 13] = [
     "c0a7fe77b1862e10",
     "0d1575a396dfe513",
     "b7cfd8dda91ebb6b",
@@ -519,6 +520,13 @@ pub(crate) const BAKE_PIXEL_SHADERS: [&str; 7] = [
     "fa455c8a3c32577b",
     "d126bcae5d5d8d26",
     "fcee612943c008e0",
+    // One-time env BRDF / area light / hair phase LUT integration (larp c048b3a):
+    "a467d848ace5810d",
+    "8992ac65c3b6b5eb",
+    "f9b6e2728e0628b0",
+    "1b86ffadd1d70850",
+    "8919e24c5ce2816a",
+    "2a0d503ba0532798",
 ];
 
 /// Geometry stages shared by every ped texture compositor / decoration bake
@@ -778,6 +786,10 @@ pub(crate) struct State {
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
     host_heaps_set: bool,
+    /// Cached `((list_ptr, list_epoch), heaps, gpu)` for `heap_buffers` ([0])
+    /// and `heap_strides` ([1]): skips repeated descriptor-heap and
+    /// `HostList::first_use` lookups within the same recording and heaps.
+    heap_tables: [((usize, u64), [usize; 2], u64); 2],
     /// The host list (its address) and its epoch the tracking above is valid
     /// for. Another list, or the same list once its `HostList::reset` gave it
     /// a new epoch, has none of what the tracking says bound: a change here
@@ -2430,6 +2442,7 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        self.heap_tables = Default::default();
         self.fresh_tables.trim();
         self.root_srv_slots.trim();
         self.root_uav_slots.clear();
@@ -2477,6 +2490,7 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        self.heap_tables = Default::default();
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -2544,6 +2558,9 @@ impl State {
             }
         }
         self.rebound(OTHERS, Binding::Heaps, was != self.heaps);
+        if was != self.heaps {
+            self.heap_tables = Default::default();
+        }
     }
 
     /// The title changed (`changed`) what the next draw or dispatch binds:
@@ -2802,6 +2819,7 @@ impl State {
         self.root_args.clear();
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
+        self.heap_tables = Default::default();
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -3868,7 +3886,15 @@ impl State {
     /// writes through a picked unordered access view stays in the host
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
-    fn heap_buffers(&self, list: &HostList) -> Option<u64> {
+    fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
+        let list_key = (std::ptr::from_ref(list) as usize, list.epoch());
+        if !crate::descriptor::host::HostHeap::hurry_active()
+            && self.heap_tables[0].0 == list_key
+            && self.heap_tables[0].1 == self.heaps
+            && self.heap_tables[0].2 != 0
+        {
+            return Some(self.heap_tables[0].2);
+        }
         let heap = self
             .heaps
             .iter()
@@ -3886,8 +3912,10 @@ impl State {
         // Stride buffers have aligned GPU addresses. Tag the list key so it
         // is distinct from aligned guest resource pointers.
         if !list.first_use(gpu as usize | 1) {
+            self.heap_tables[0] = (list_key, self.heaps, gpu);
             return Some(gpu);
         }
+        self.heap_tables[0] = (list_key, self.heaps, gpu);
         // The list may outlive the title's heap object, which owns the table.
         if let Some(buffer) = host.strides_buffer() {
             list.keep(buffer);
@@ -3954,7 +3982,14 @@ impl State {
     /// The GPU address of the bound view heap's stride/kind table without
     /// running the bindless heap buffer/texture sweep (for shaders that only
     /// inspect descriptors already mirrored via their descriptor tables).
-    fn heap_strides(&self, list: &HostList) -> Option<u64> {
+    fn heap_strides(&mut self, list: &HostList) -> Option<u64> {
+        let list_key = (std::ptr::from_ref(list) as usize, list.epoch());
+        if self.heap_tables[1].0 == list_key
+            && self.heap_tables[1].1 == self.heaps
+            && self.heap_tables[1].2 != 0
+        {
+            return Some(self.heap_tables[1].2);
+        }
         let heap = self
             .heaps
             .iter()
@@ -3969,6 +4004,7 @@ impl State {
         {
             list.keep(buffer);
         }
+        self.heap_tables[1] = (list_key, self.heaps, gpu);
         Some(gpu)
     }
 

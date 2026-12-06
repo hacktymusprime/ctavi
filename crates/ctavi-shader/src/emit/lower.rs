@@ -5101,6 +5101,8 @@ impl<'a> Lower<'a> {
     /// whether the other half was not met because it had left the program: what it wrote
     /// for this meeting is old ([`Self::zero_if_absent`]).
     fn meet(&mut self) -> Option<V> {
+        self.lds_run = None;
+        self.lds_batch = None;
         if self.pairs.is_none() {
             let c = self.cur;
             self.group_sync(c);
@@ -7161,6 +7163,7 @@ impl<'a> Lower<'a> {
             && matches!(inst.fields, Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. } | Fields::Ds { .. })
         {
             self.lds_batch = None;
+            self.lds_run = None;
         }
         if self.split_lds
             && lds_access
@@ -7168,10 +7171,12 @@ impl<'a> Lower<'a> {
         {
             if self.lds_looped.contains(&(b, i)) {
                 // (in a loop the host waves take each on its own: a fence, no wait)
+                self.lds_run = None;
                 let (fence, void) = (self.s.m.i32(8), self.s.t.void);
                 self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
             } else if FOLDED.get() && EXACT_LDS.get() && self.lds_meet.as_ref().is_some_and(|(all, _)| !all[b]) {
                 // (`with_exact_lds`: where not every lane runs, a fence; no wait)
+                self.lds_run = None;
                 let (fence, void) = (self.s.m.i32(8), self.s.t.void);
                 self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
             } else if self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]) {
@@ -7195,6 +7200,18 @@ impl<'a> Lower<'a> {
                     self.lds_run = Some(write);
                 } else if batched {
                     // (the run's first access met: the other half has made no LDS access since)
+                    if !name.starts_with("ds_read") {
+                        self.lds_run = Some(true);
+                    }
+                    met = true;
+                } else if self.pairs.is_some() {
+                    // Consecutive `ds_read*` in the same block already synchronized against all
+                    // preceding LDS writes at the first read; neither half writes LDS between them.
+                    let write = !name.starts_with("ds_read");
+                    if write || self.lds_run != Some(false) {
+                        self.meet();
+                    }
+                    self.lds_run = Some(write);
                     met = true;
                 } else {
                     // the two host waves of a console wave meet before each LDS access: what the
@@ -7240,6 +7257,8 @@ impl<'a> Lower<'a> {
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
                 self.flush_block_marks();
+                self.lds_run = None;
+                self.lds_batch = None;
                 // Thread-group sync with a shared-memory fence, and a UAV
                 // fence when the program writes UAVs (the waits before an
                 // s_barrier make those writes visible on the console).

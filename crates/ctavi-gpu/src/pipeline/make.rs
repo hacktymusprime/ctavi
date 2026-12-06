@@ -128,11 +128,13 @@ enum DeadRtKind {
     Skin,
     /// `CSGenerateHairVB`: generates hair geometry for BVH input.
     Hair,
-    /// `CS_ScreenProbes_TraceRays*_BVH*`: traces screen probes against BVH
-    /// (voxel and fallback forms do not walk BVH and must keep running).
+    /// `CS_ScreenProbes_TraceRays*_BVH*`: traces screen probes against BVH and
+    /// voxel/SDF fallback (`+0xc0`), writing probe radiance/tile outputs read by
+    /// downstream water and GI shading (opt-in skip via `CTAVI_RT_SKIP_TRACE=1`).
     ProbeTraceBvh,
-    /// `CS_RaytraceVBuffer*` (non-Voxels, non-Fallback): traces reflections
-    /// against BVH.
+    /// `CS_RaytraceVBuffer*` (non-Voxels, non-Fallback): writes V-buffer hit/miss
+    /// and ray-binning outputs read by downstream reflection/GI shaders (opt-in
+    /// skip via `CTAVI_RT_SKIP_TRACE=1`).
     RaytraceVBuffer,
     /// `CS_Primary_GatherCopy`: primary probe gather/copy (opt-in skip via
     /// `CTAVI_RT_SKIP_GATHER_COPY=1`).
@@ -167,6 +169,7 @@ fn dead_rt_kind(container: &[u8]) -> Option<DeadRtKind> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DeadRtPolicy {
     skip_dead: bool,
+    skip_trace: bool,
     skip_gather_copy: bool,
 }
 
@@ -174,13 +177,16 @@ impl DeadRtPolicy {
     fn from_env(
         builder_env: Option<&std::ffi::OsStr>,
         skip_dead_env: Option<&std::ffi::OsStr>,
+        skip_trace_env: Option<&std::ffi::OsStr>,
         skip_gather_copy_env: Option<&std::ffi::OsStr>,
     ) -> Self {
         let builder_on = builder_env.is_some_and(|v| v == "1");
         let skip_dead = !builder_on && skip_dead_env.is_some_and(|v| v == "1");
+        let skip_trace = !builder_on && skip_trace_env.is_some_and(|v| v == "1");
         let skip_gather_copy = !builder_on && skip_gather_copy_env.is_some_and(|v| v == "1");
         Self {
             skip_dead,
+            skip_trace,
             skip_gather_copy,
         }
     }
@@ -193,11 +199,13 @@ impl DeadRtPolicy {
             let policy = Self::from_env(
                 hw.as_deref().or(std::env::var_os("CTAVI_BVH_BUILDER").as_deref()),
                 std::env::var_os("CTAVI_RT_SKIP_DEAD").as_deref(),
+                std::env::var_os("CTAVI_RT_SKIP_TRACE").as_deref(),
                 std::env::var_os("CTAVI_RT_SKIP_GATHER_COPY").as_deref(),
             );
-            if policy.skip_dead || policy.skip_gather_copy {
+            if policy.skip_dead || policy.skip_trace || policy.skip_gather_copy {
                 tracing::info!(
                     skip_dead = policy.skip_dead,
+                    skip_trace = policy.skip_trace,
                     skip_gather_copy = policy.skip_gather_copy,
                     "opt-in ray-tracing compute pass skipping enabled while BVH builder is off"
                 );
@@ -208,7 +216,7 @@ impl DeadRtPolicy {
 }
 
 fn dead_rt_left_out(shaders: &[Arc<Shader>], policy: DeadRtPolicy) -> Option<&'static str> {
-    if !policy.skip_dead && !policy.skip_gather_copy {
+    if !policy.skip_dead && !policy.skip_trace && !policy.skip_gather_copy {
         return None;
     }
     for shader in shaders {
@@ -222,10 +230,10 @@ fn dead_rt_left_out(shaders: &[Arc<Shader>], policy: DeadRtPolicy) -> Option<&'s
             Some(DeadRtKind::Hair) if policy.skip_dead => {
                 return Some("ray-tracing hair geometry pass without BVH, left out");
             }
-            Some(DeadRtKind::ProbeTraceBvh) if policy.skip_dead => {
+            Some(DeadRtKind::ProbeTraceBvh) if policy.skip_trace => {
                 return Some("screen-probe BVH trace pass without BVH, left out");
             }
-            Some(DeadRtKind::RaytraceVBuffer) if policy.skip_dead => {
+            Some(DeadRtKind::RaytraceVBuffer) if policy.skip_trace => {
                 return Some("ray-tracing vbuffer pass without BVH, left out");
             }
             Some(DeadRtKind::PrimaryGatherCopy) if policy.skip_gather_copy => {
@@ -3180,44 +3188,58 @@ mod tests {
         let s = OsStr::new;
 
         assert_eq!(
-            DeadRtPolicy::from_env(None, None, None),
+            DeadRtPolicy::from_env(None, None, None, None),
             DeadRtPolicy {
                 skip_dead: false,
+                skip_trace: false,
                 skip_gather_copy: false,
             }
         );
         assert_eq!(
-            DeadRtPolicy::from_env(Some(s("0")), Some(s("0")), Some(s("0"))),
+            DeadRtPolicy::from_env(Some(s("0")), Some(s("0")), Some(s("0")), Some(s("0"))),
             DeadRtPolicy {
                 skip_dead: false,
+                skip_trace: false,
                 skip_gather_copy: false,
             }
         );
         assert_eq!(
-            DeadRtPolicy::from_env(None, Some(s("1")), None),
+            DeadRtPolicy::from_env(None, Some(s("1")), None, None),
             DeadRtPolicy {
                 skip_dead: true,
+                skip_trace: false,
                 skip_gather_copy: false,
             }
         );
         assert_eq!(
-            DeadRtPolicy::from_env(None, None, Some(s("1"))),
+            DeadRtPolicy::from_env(None, None, Some(s("1")), None),
             DeadRtPolicy {
                 skip_dead: false,
+                skip_trace: true,
+                skip_gather_copy: false,
+            }
+        );
+        assert_eq!(
+            DeadRtPolicy::from_env(None, None, None, Some(s("1"))),
+            DeadRtPolicy {
+                skip_dead: false,
+                skip_trace: false,
                 skip_gather_copy: true,
             }
         );
         assert_eq!(
-            DeadRtPolicy::from_env(Some(s("0")), Some(s("1")), Some(s("1"))),
+            DeadRtPolicy::from_env(Some(s("0")), Some(s("1")), Some(s("1")), Some(s("1"))),
             DeadRtPolicy {
                 skip_dead: true,
+                skip_trace: true,
                 skip_gather_copy: true,
             }
         );
         assert_eq!(
-            DeadRtPolicy::from_env(Some(s("1")), Some(s("1")), Some(s("1"))),
+            DeadRtPolicy::from_env(Some(s("1")), Some(s("1")), Some(s("1")), Some(s("1"))),
             DeadRtPolicy {
                 skip_dead: false,
+                skip_trace: false,
                 skip_gather_copy: false,
             }
         );
@@ -3239,14 +3261,22 @@ mod tests {
         };
         let skip_dead_only = DeadRtPolicy {
             skip_dead: true,
+            skip_trace: false,
+            skip_gather_copy: false,
+        };
+        let skip_trace_only = DeadRtPolicy {
+            skip_dead: false,
+            skip_trace: true,
             skip_gather_copy: false,
         };
         let gather_only = DeadRtPolicy {
             skip_dead: false,
+            skip_trace: false,
             skip_gather_copy: true,
         };
         let default_off = DeadRtPolicy {
             skip_dead: false,
+            skip_trace: false,
             skip_gather_copy: false,
         };
 
@@ -3256,6 +3286,34 @@ mod tests {
             skip_dead_only,
         );
         assert!(rt_skin.left_out.is_some());
+
+        let probe_trace_under_skip_dead = Pending::new_with(
+            vec![shader("compute", b"CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed")],
+            None,
+            skip_dead_only,
+        );
+        assert_eq!(probe_trace_under_skip_dead.left_out, None);
+
+        let vbuf_under_skip_dead = Pending::new_with(
+            vec![shader("compute", b"CS_RaytraceVBuffer_ShaderBinning_WithFar")],
+            None,
+            skip_dead_only,
+        );
+        assert_eq!(vbuf_under_skip_dead.left_out, None);
+
+        let probe_trace_opt_in = Pending::new_with(
+            vec![shader("compute", b"CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed")],
+            None,
+            skip_trace_only,
+        );
+        assert!(probe_trace_opt_in.left_out.is_some());
+
+        let vbuf_opt_in = Pending::new_with(
+            vec![shader("compute", b"CS_RaytraceVBuffer_ShaderBinning_WithFar")],
+            None,
+            skip_trace_only,
+        );
+        assert!(vbuf_opt_in.left_out.is_some());
 
         let non_compute = Pending::new_with(
             vec![shader("vertex", b"CSComputeSkinningRigidVelocity_1")],

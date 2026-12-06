@@ -4252,6 +4252,96 @@ fn wave64_uav_order_negative_controls_and_divergent_safety() {
     }
 }
 
+/// Consecutive `ds_read*` instructions in pair-meeting form share one `meet_pair` at the first read,
+/// while intervening `ds_write*` and `s_barrier` re-arm meetings and preserve bit-exact GPU execution.
+#[test]
+fn pair_meetings_coalesce_consecutive_lds_reads_and_preserve_hw_parity() {
+    let v_lshlrev_k = |d: u8, sh: u8, s: u8| {
+        0x3400_0000 | (u32::from(d) << 17) | (u32::from(s) << 9) | u32::from(128 + sh)
+    };
+    let v_add_k = |d: u8, k: u8, s: u8| {
+        0x4A00_0000 | (u32::from(d) << 17) | (u32::from(s) << 9) | u32::from(128 + k)
+    };
+    let v_add_vv = |d: u8, a: u8, b: u8| {
+        0x4A00_0000 | (u32::from(d) << 17) | (u32::from(b) << 9) | (256 + u32::from(a))
+    };
+    let v_xor_k = |d: u8, k: u8| 0x3A00_0000 | (u32::from(d) << 17) | u32::from(128 + k);
+
+    let mut words = vec![
+        0x7D88_0000,          // v_cmp_gt_u32 vcc, s0, v0 (forces console wave_size(32) + pair meetings)
+        0xBE87_106A,          // s_bcnt1_i32_b64 s7, vcc (64 in wave 0, 0 in wave 1)
+        v_lshlrev_k(2, 2, 0), // v2 = tid * 4
+        v_add_k(3, 1, 0),     // v3 = tid + 1
+    ];
+    // W: lds[tid * 4] = tid + 1
+    words.extend(ds_enc_w(0x0d, 0, 0, 2, 3, 0, 0));
+    // R1, R2, R3: three consecutive LDS reads (cross-half, intra-half, neighbor).
+    words.push(v_xor_k(4, 32));
+    words.push(v_lshlrev_k(4, 2, 4));
+    words.extend(ds_enc_w(0x36, 0, 0, 4, 0, 0, 10)); // v10 = lds[(tid ^ 32) * 4]
+    words.push(v_xor_k(4, 16));
+    words.push(v_lshlrev_k(4, 2, 4));
+    words.extend(ds_enc_w(0x36, 0, 0, 4, 0, 0, 11)); // v11 = lds[(tid ^ 16) * 4]
+    words.push(v_xor_k(4, 1));
+    words.push(v_lshlrev_k(4, 2, 4));
+    words.extend(ds_enc_w(0x36, 0, 0, 4, 0, 0, 12)); // v12 = lds[(tid ^ 1) * 4]
+    // Barrier resets read run before second write + two consecutive reads.
+    words.push(0xBF8A_0000); // s_barrier
+    words.push(v_add_vv(13, 10, 11)); // v13 = v10 + v11
+    words.extend(ds_enc_w(0x0d, 0, 0, 2, 13, 0, 0)); // W2: lds[tid * 4] = v13
+    words.push(v_xor_k(4, 32));
+    words.push(v_lshlrev_k(4, 2, 4));
+    words.extend(ds_enc_w(0x36, 0, 0, 4, 0, 0, 14)); // R4: lds[(tid ^ 32) * 4]
+    words.push(v_xor_k(4, 1));
+    words.push(v_lshlrev_k(4, 2, 4));
+    words.extend(ds_enc_w(0x36, 0, 0, 4, 0, 0, 15)); // R5: lds[(tid ^ 1) * 4]
+    words.push(v_add_vv(13, 13, 12));
+    words.push(v_add_vv(13, 13, 14));
+    words.push(v_add_vv(13, 13, 15));
+    words.push(0x4A1A_1A07); // v_add_nc_u32 v13, s7, v13
+    words.extend(buffer_store_uav(13, 2)); // uav[tid * 4] = v10 + v11 + v12 + v14 + v15 + s7
+
+    let mut native = native_of(&words, true, 128);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 2 << 15;
+    }
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let wide = branches_of(&p, "s_cbranch_execz");
+    let shader = super::bitcode::census::counting(|| in_the_pair_form(&native, &p, &wide));
+    let census = super::bitcode::census::take(&shader.dxil).expect("census");
+    let atomic_bin_ops = census
+        .calls
+        .iter()
+        .find(|(n, _)| n == "atomicBinOp.i32")
+        .map_or(0, |(_, c)| *c);
+    let barriers = census.counts[super::bitcode::census::KINDS.iter().position(|&k| k == "barrier").unwrap()];
+    // Expect 5 `meet_pair`s (`s_bcnt1` exchange + W, R1, W2, R4; R2/R3/R5 elided), each emitting
+    // 1 `atomicBinOp.i32` and 4 `barrier`s, plus 1 group `s_barrier` (= 21 barriers total vs 33 uncoalesced).
+    assert_eq!(
+        (atomic_bin_ops, barriers),
+        (5, 21),
+        "expected 5 meet_pair calls (R2/R3/R5 elided) + 1 s_barrier, got counts={:?}, calls={:?}",
+        census.counts,
+        census.calls
+    );
+
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone()).expect("DXIL validation");
+    }
+    if let Some(out) = dispatched_words(&shader, &[64], 128) {
+        for tid in 0..128u32 {
+            let v10 = (tid ^ 32) + 1;
+            let v11 = (tid ^ 16) + 1;
+            let v12 = (tid ^ 1) + 1;
+            let v14 = ((tid ^ 32) ^ 32) + 1 + ((tid ^ 32) ^ 16) + 1;
+            let v15 = ((tid ^ 1) ^ 32) + 1 + ((tid ^ 1) ^ 16) + 1;
+            let s7 = if tid < 64 { 64 } else { 0 };
+            let expected = v10 + v11 + v12 + v14 + v15 + s7;
+            assert_eq!(out[tid as usize], expected, "tid={tid}");
+        }
+    }
+}
+
 /// Turns [`lower::lds_isolated_add`] on for this thread until dropped.
 struct OnTill(Option<bool>);
 
