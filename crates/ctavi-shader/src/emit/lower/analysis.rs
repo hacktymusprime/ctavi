@@ -323,6 +323,11 @@ fn current_program() -> String {
     PROGRAM.with_borrow(String::clone)
 }
 
+/// Whether the program [`with_program`] set on this thread has hash `hash`.
+pub(super) fn is_program(hash: &str) -> bool {
+    PROGRAM.with(|p| p.borrow().as_str() == hash)
+}
+
 /// The reflections' programs (`sr_tracing:CS_RayPrePass_Opaque_SSR`, `sr_denoising:CS_TemporalResolve*`):
 /// in the wave-wide form they wrote garbage colour into every glossy surface (green floors, glitter in
 /// windows, 2026-11-28); left without it, as before that form, reflections are right.
