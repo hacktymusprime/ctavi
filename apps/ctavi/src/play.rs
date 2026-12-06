@@ -133,11 +133,10 @@ const SETTINGS: &[(&str, &str)] = &[
     // ("CTAVI_PACK_SMALL", "1"),
     // The card copies, the heaps' wait and the sending go to a second thread (mode 2 keeps the
     // submissions on the line's thread in the cases that could send one wrong frame): 5.5-7.5 ms
-    // a frame off the busiest thread, 15.3-16.6 fps against 15.0 on the full route.
-    // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
-    // ("CTAVI_SUBMIT_SPLIT", "2"),
-    // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
-    // ("CTAVI_OFF_LINE", "1"),
+    // a frame off the busiest thread, 15.3-16.6 fps against 15.0 on the full route; RTX 4070 Ti
+    // City tests (runs 145826, 151339, 153104): prep 19.1 -> 15.5-17.0 ms, 0 errors.
+    ("CTAVI_SUBMIT_SPLIT", "2"),
+    ("CTAVI_OFF_LINE", "1"),
     ("CTAVI_MAP_THREADS", "1"),
     // A frame's texture passes within 8 ms together; helpers woken at each submission's start
     // (foxhound 0.2.0-pre.4, from its PR #13; its launcher sets 8 and 1)

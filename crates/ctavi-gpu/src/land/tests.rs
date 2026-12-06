@@ -468,3 +468,14 @@ fn what_landing_costs() {
         busy.store(false, Ordering::Relaxed);
     });
 }
+
+#[test]
+fn default_threads_scales_to_six_on_sixteen_logical_cpus() {
+    assert_eq!(default_threads(1), 1);
+    assert_eq!(default_threads(4), 2);
+    assert_eq!(default_threads(8), 3);
+    assert_eq!(default_threads(12), 4);
+    assert_eq!(default_threads(16), 6);
+    assert_eq!(default_threads(24), 6);
+    assert_eq!(default_threads(32), 6);
+}

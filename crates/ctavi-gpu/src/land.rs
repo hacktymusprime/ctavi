@@ -47,12 +47,17 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// Default landing thread count scaled by host parallelism (`6` on 16+ logical CPUs).
+fn default_threads(parallelism: usize) -> usize {
+    parallelism.div_ceil(3).clamp(1, 6)
+}
+
 /// How many threads land, the relay's own counted (`CTAVI_LAND_THREADS`).
 fn threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| {
         let asked = std::env::var("CTAVI_LAND_THREADS").ok().and_then(|v| v.trim().parse().ok());
-        asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 4).clamp(1, 4)).clamp(1, 16)
+        asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| default_threads(n.get()))).clamp(1, 16)
     })
 }
 
