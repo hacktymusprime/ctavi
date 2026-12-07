@@ -563,6 +563,9 @@ pub(crate) struct Twin {
     /// through: no colour format shares a family with a depth-stencil
     /// format, but the host copies between a buffer and one plane.
     pub(crate) through: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    /// Cached copyable footprints for the stencil plane's mips and slices
+    /// in [`Twin::through`], computed once at twin creation.
+    pub(crate) through_rows: Box<[windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT]>,
     /// `through` holds a stencil plane (its subresources follow the depth
     /// plane's in the depth texture); else, with `CTAVI_TWIN_VIA_BUFFER=1`,
     /// the one plane of a depth format without stencil.
@@ -783,19 +786,20 @@ fn twin_texture(
     // between a depth and a colour texture.
     static VIA_BUFFER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let via_buffer = *VIA_BUFFER.get_or_init(|| crate::switch::on("CTAVI_TWIN_VIA_BUFFER"));
-    let through = if stencil || via_buffer {
+    let (through, through_rows) = if stencil || via_buffer {
         // SAFETY: a live texture.
         let of = unsafe { depth.GetDesc() };
         let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
+        let mut rows = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); planes as usize];
         let mut bytes = 0;
-        // SAFETY: a plain query; the out pointer is ours.
+        // SAFETY: a plain query; the out pointers are ours.
         unsafe {
             host.device.GetCopyableFootprints(
                 &of,
                 planes,
                 planes,
                 0,
-                None,
+                Some(rows.as_mut_ptr()),
                 None,
                 None,
                 Some(&mut bytes),
@@ -806,17 +810,17 @@ fn twin_texture(
         if !stencil && bytes == u64::MAX {
             static TOLD: std::sync::Once = std::sync::Once::new();
             TOLD.call_once(|| tracing::info!(desc = ?of, "depth twin kept on a whole copy: no copy layout for it (CTAVI_TWIN_VIA_BUFFER)"));
-            None
+            (None, Box::default())
         } else {
             let Some(buffer) = host.uav_buffer(bytes) else {
                 TWINS[1].fetch_add(1, Relaxed);
                 return None;
             };
             crate::cardledger::retag(&buffer, crate::cardledger::Kind::TwinTexture);
-            Some(buffer)
+            (Some(buffer), rows.into_boxed_slice())
         }
     } else {
-        None
+        (None, Box::default())
     };
     // The twin of the depth plane of a format with a stencil plane: R16
     // typeless (53) for the console's 16-bit depth-stencil formats (118 to
@@ -862,6 +866,7 @@ fn twin_texture(
         colour: std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS)),
         behind: std::sync::atomic::AtomicU32::new(0),
         through,
+        through_rows,
         stencil,
         plane,
         plane_views: Default::default(),

@@ -753,7 +753,9 @@ pub(super) fn rumble_report_with_lightbar(
 }
 
 #[cfg(windows)]
-pub(super) use host::{hid_paths, pads, rumble, stop_rumble};
+pub(super) use host::{hid_paths, pads_into, rumble, stop_rumble};
+#[cfg(all(windows, test))]
+pub(super) use host::pads;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -802,27 +804,40 @@ pub(super) fn in_path(path: &str) -> Option<Sony> {
 /// XInput does not identify the corresponding physical HID device. Prefer
 /// it in automatic mode. If both sources are requested, retain the slot of
 /// every connected HID pad unless that slot has been claimed by XInput.
+#[cfg(test)]
 pub(super) fn slots(
+    mode: Mode,
+    xinput: [Option<PadState>; super::PADS],
+    assigned: &mut [Option<u64>; super::PADS],
+    hid: impl FnOnce() -> Vec<(u64, PadState)>,
+) -> [Option<PadState>; super::PADS] {
+    let mut buf = Vec::new();
+    slots_into(mode, xinput, assigned, &mut buf, |out| *out = hid())
+}
+
+/// [`slots`], reusing `hid_buf` across polls.
+pub(super) fn slots_into(
     mode: Mode,
     mut xinput: [Option<PadState>; super::PADS],
     assigned: &mut [Option<u64>; super::PADS],
-    hid: impl FnOnce() -> Vec<(u64, PadState)>,
+    hid_buf: &mut Vec<(u64, PadState)>,
+    fill_hid: impl FnOnce(&mut Vec<(u64, PadState)>),
 ) -> [Option<PadState>; super::PADS] {
     if mode == Mode::Off || mode == Mode::Auto && xinput.iter().any(Option::is_some) {
         assigned.fill(None);
         return xinput;
     }
-    let pads = hid();
+    fill_hid(hid_buf);
     for (slot, owner) in xinput.iter_mut().zip(assigned.iter_mut()) {
         if slot.is_none()
-            && let Some((_, state)) = pads.iter().find(|(id, _)| Some(*id) == *owner)
+            && let Some((_, state)) = hid_buf.iter().find(|(id, _)| Some(*id) == *owner)
         {
             *slot = Some(*state);
         } else {
             *owner = None;
         }
     }
-    for (id, state) in pads {
+    for &(id, state) in hid_buf.iter() {
         if assigned.contains(&Some(id)) {
             continue;
         }
@@ -908,10 +923,20 @@ mod host {
     /// and a log line each time) while that pad stays open.
     static TWINS: Mutex<Vec<(Vec<u16>, [u8; 6])>> = Mutex::new(Vec::new());
 
-    /// The open pads' latest states with their connection ids, oldest
-    /// connection first, without the pads that are silent or yet to report;
-    /// the first call starts looking for them.
+    fn fill_states(pads: &[Pad], out: &mut Vec<(u64, PadState)>) {
+        out.clear();
+        out.extend(pads.iter().filter_map(|pad| Some((pad.id, pad.state?))));
+    }
+
+    #[cfg(test)]
     pub(in super::super) fn pads() -> Vec<(u64, PadState)> {
+        let mut out = Vec::new();
+        pads_into(&mut out);
+        out
+    }
+
+    /// [`pads_into`] writes the open pads' latest states into `out` without allocating.
+    pub(in super::super) fn pads_into(out: &mut Vec<(u64, PadState)>) {
         static STARTED: LazyLock<()> = LazyLock::new(|| {
             std::thread::spawn(|| {
                 loop {
@@ -921,10 +946,35 @@ mod host {
             });
         });
         LazyLock::force(&STARTED);
-        lock()
-            .iter()
-            .filter_map(|pad| Some((pad.id, pad.state?)))
-            .collect()
+        let pads = lock();
+        fill_states(&pads, out);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn fill_states_reuses_capacity_and_skips_silent_pads() {
+        let state = PadState {
+            buttons: 0x4,
+            ..Default::default()
+        };
+        let pad = |id, state| Pad {
+            id,
+            path: Vec::new(),
+            mac: None,
+            state,
+            rumble: (0, 0),
+        };
+        let pads = [pad(1, Some(state)), pad(2, None)];
+        let mut out = Vec::with_capacity(2);
+        out.push((99, PadState::default()));
+        let pointer = out.as_ptr();
+        let capacity = out.capacity();
+
+        fill_states(&pads, &mut out);
+
+        assert_eq!(out, [(1, state)]);
+        assert_eq!(out.capacity(), capacity);
+        assert_eq!(out.as_ptr(), pointer);
     }
 
     /// Asks pad `id` (a connection id from [`pads`]) to run its motors at

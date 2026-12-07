@@ -2339,7 +2339,6 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     }
     let copies = spans.len();
     *last_spans = copies;
-    let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
     // Memory that is not write-watched is copied whole by every refresh.
     // It was once refreshed only every 120 frames (unmapped pages read
     // one by one cost 14 GB a frame in run 11, before they were
@@ -2391,14 +2390,17 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let seen = LOGGED.load(Ordering::Relaxed);
     if u64::from(views) > seen + seen / 2 {
         LOGGED.store(u64::from(views), Ordering::Relaxed);
-        tracing::info!(
-            slots = slots.len(),
-            views,
-            copies,
-            mb = bytes >> 20,
-            ms = started.elapsed().as_millis(),
-            "buffer views of the heap made ready for shaders that pick them by index"
-        );
+        if tracing::enabled!(tracing::Level::INFO) {
+            let bytes: u64 = found.iter().map(|s| s.2 - s.1).sum();
+            tracing::info!(
+                slots = slots.len(),
+                views,
+                copies,
+                mb = bytes >> 20,
+                ms = started.elapsed().as_millis(),
+                "buffer views of the heap made ready for shaders that pick them by index"
+            );
+        }
     }
     found
 }

@@ -242,12 +242,13 @@ fn lower_with(
     plan: rayquery::Plan,
     batch_lane_reads: bool,
 ) -> Result<Lowered, ShaderError> {
+    let fixed = Fixed::new(parts);
     let mut bad = HashMap::new();
     let lift = plan.is_active();
     let mut plan = Some(plan);
     loop {
         let rq = plan.take().unwrap_or_default();
-        let mut lower = Lower::new_with(parts, &bad, rq, batch_lane_reads);
+        let mut lower = Lower::new_with(parts, &fixed, &bad, rq, batch_lane_reads);
         lower.particle_knee = knee;
         match lower.run(counted) {
             Ok(l) => return Ok(l),
@@ -488,6 +489,104 @@ fn ir_dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
     }
 }
 
+/// What [`Lower::new_with`] takes from the program alone: the same for every attempt of
+/// [`lower_with`], which differ only in `bad` (`Stop::Retry`) and lifted `rq`, so made once
+/// and borrowed by each attempt.
+pub(super) struct Fixed<'a> {
+    phi_at: HashMap<Value, (usize, usize)>,
+    ordered: HashSet<Site>,
+    params: HashMap<Value, (usize, u32)>,
+    descriptors: HashMap<(Site, bool), &'a Source>,
+    scalar: HashMap<Site, Address>,
+    loaded_uses: HashMap<Site, Vec<(Site, u8)>>,
+    sampler_loads: HashSet<Site>,
+    readers: OnceCell<HashMap<Value, Vec<Site>>>,
+    exports: HashMap<Site, &'a Export>,
+    interps: HashMap<Site, &'a Interp>,
+    def_block: HashMap<Value, usize>,
+    half_outputs: HashMap<u8, (bool, Option<u8>)>,
+}
+
+impl<'a> Fixed<'a> {
+    pub(super) fn new(x: &'a Parts<'a>) -> Self {
+        let p = x.p;
+        let mut phi_at = HashMap::new();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (i, phi) in block.phis.iter().enumerate() {
+                phi_at.insert(phi.value, (b, i));
+            }
+        }
+        let mut loaded_uses: HashMap<Site, Vec<(Site, u8)>> = HashMap::new();
+        let mut sampler_loads: HashSet<Site> = HashSet::new();
+        for d in &x.res.descriptors {
+            let mut mine: Vec<Site> = Vec::new();
+            for leaf in d.source.leaves() {
+                if let Source::Loaded { load, first } = *leaf {
+                    match d.role {
+                        Role::Resource if !mine.contains(&load) => {
+                            mine.push(load);
+                            loaded_uses.entry(load).or_default().push((d.site, first));
+                        }
+                        Role::Sampler => {
+                            sampler_loads.insert(load);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Self {
+            phi_at,
+            ordered: if x.native.stage == HwStage::Ps {
+                ordered_section(p)
+            } else {
+                HashSet::new()
+            },
+            params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
+            descriptors: x
+                .res
+                .descriptors
+                .iter()
+                .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
+                .collect(),
+            scalar: x.res.scalar.iter().copied().collect(),
+            loaded_uses,
+            sampler_loads,
+            readers: OnceCell::new(),
+            exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
+            interps: {
+                let mut m: HashMap<Site, &Interp> =
+                    x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
+                if FIRST_HALF_PAIRS.get()
+                    && std::env::var_os("CTAVI_FIRST_HALF").is_none_or(|v| v != "0")
+                {
+                    for (_, i) in &x.io.interps {
+                        if let Interp::Interpolated { first, .. } = i {
+                            for s in first {
+                                m.entry(*s).or_insert(i);
+                            }
+                        }
+                    }
+                }
+                m
+            },
+            def_block: p
+                .blocks
+                .iter()
+                .enumerate()
+                .flat_map(|(b, block)| {
+                    block
+                        .insts
+                        .iter()
+                        .flat_map(move |i| i.writes.iter().map(move |w| (w.1, b)))
+                        .chain(block.phis.iter().map(move |phi| (phi.value, b)))
+                })
+                .collect(),
+            half_outputs: half_outputs(&x.native.io, &x.outputs),
+        }
+    }
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -501,12 +600,12 @@ struct Lower<'a> {
     bools: HashMap<(usize, Bool), V>,
     lane_bits: HashMap<Value, V>,
     /// IR phi location by value.
-    phi_at: HashMap<Value, (usize, usize)>,
+    phi_at: &'a HashMap<Value, (usize, usize)>,
     /// Descriptor dwords with no host value (addresses, formats, all of a constant
     /// buffer's): no program reads them as numbers ([`Self::dead`]).
     stale: HashSet<Value>,
     /// See [`ordered_section`] (pixel programs).
-    ordered: HashSet<Site>,
+    ordered: &'a HashSet<Site>,
     /// Raw UAV buffers (see [`Lower::entry`]) the program loads from past its
     /// wave's cache (GLC): other groups write what it waits for. On the host
     /// they are globally coherent; a load in a loop that only waits would
@@ -527,19 +626,23 @@ struct Lower<'a> {
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
     read_phis: HashSet<Value>,
-    params: HashMap<Value, (usize, u32)>,
+    params: &'a HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
     samplers: Vec<[u32; 4]>,
-    descriptors: HashMap<(Site, bool), &'a Source>,
-    scalar: HashMap<Site, Address>,
+    descriptors: &'a HashMap<(Site, bool), &'a Source>,
+    scalar: &'a HashMap<Site, Address>,
+    /// Per scalar load, the resource descriptors with a leaf made of its dwords.
+    loaded_uses: &'a HashMap<Site, Vec<(Site, u8)>>,
+    /// Scalar loads whose dwords make a leaf of a sampler descriptor.
+    sampler_loads: &'a HashSet<Site>,
     /// Values a scalar or vector instruction or a phi reads, made on first use
     /// ([`Self::read_as_number`]).
     numbers: OnceCell<HashSet<Value>>,
     /// The instructions reading each value, made on first use ([`Self::computed_with`]).
-    readers: OnceCell<HashMap<Value, Vec<&'a Inst>>>,
-    exports: HashMap<Site, &'a Export>,
-    interps: HashMap<Site, &'a Interp>,
+    readers: &'a OnceCell<HashMap<Value, Vec<Site>>>,
+    exports: &'a HashMap<Site, &'a Export>,
+    interps: &'a HashMap<Site, &'a Interp>,
     /// Inputs declared at center that are also evaluated at centroid.
     centroid_inputs: HashSet<usize>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
@@ -683,7 +786,7 @@ struct Lower<'a> {
     pair_safe: bool,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
-    half_outputs: HashMap<u8, (bool, Option<u8>)>,
+    half_outputs: &'a HashMap<u8, (bool, Option<u8>)>,
     /// How lane masks become data.
     mask_data: MaskData,
     /// The instruction being lowered may read lane masks as data.
@@ -695,7 +798,7 @@ struct Lower<'a> {
     /// with another) would otherwise recurse until the stack overflows.
     balloting: HashSet<Value>,
     /// Block writing each value.
-    def_block: HashMap<Value, usize>,
+    def_block: &'a HashMap<Value, usize>,
     /// IR block being lowered.
     cur_ir: usize,
     /// Whole-wave sections by block and start index.
@@ -1522,21 +1625,21 @@ pub(super) fn may_return_at_loop_limit(p: &Program, st: &Structured) -> bool {
 
 impl<'a> Lower<'a> {
     #[cfg(test)]
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
-        Self::new_with(x, bad, rayquery::Plan::default(), batch_lane_reads_on([0; 16]))
+    fn new(x: &'a Parts<'a>, fixed: &'a Fixed<'a>, bad: &'a HashMap<Value, Why>) -> Self {
+        Self::new_with(x, fixed, bad, rayquery::Plan::default(), batch_lane_reads_on([0; 16]))
     }
 
     /// With `rq` the ray queries lifted to `RayQuery` ([`rayquery::analyze`]):
     /// the analyses below leave out what the lifted loops were (their LDS
     /// stack, their lane reads), which the program no longer runs.
-    fn new_with(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, rq: rayquery::Plan, batch_lane_reads: bool) -> Self {
+    fn new_with(
+        x: &'a Parts<'a>,
+        fixed: &'a Fixed<'a>,
+        bad: &'a HashMap<Value, Why>,
+        rq: rayquery::Plan,
+        batch_lane_reads: bool,
+    ) -> Self {
         let p = x.p;
-        let mut phi_at = HashMap::new();
-        for (b, block) in p.blocks.iter().enumerate() {
-            for (i, phi) in block.phis.iter().enumerate() {
-                phi_at.insert(phi.value, (b, i));
-            }
-        }
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
@@ -1968,7 +2071,7 @@ impl<'a> Lower<'a> {
             cur: 0,
             bools: HashMap::new(),
             lane_bits: HashMap::new(),
-            phi_at,
+            phi_at: &fixed.phi_at,
             mask_phis: HashMap::new(),
             pending_masks: Vec::new(),
             data_phis: Vec::new(),
@@ -1979,44 +2082,19 @@ impl<'a> Lower<'a> {
             page_there: None,
             looks: Vec::new(),
             idom: None,
-            ordered: if x.native.stage == HwStage::Ps {
-                ordered_section(p)
-            } else {
-                HashSet::new()
-            },
-            params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
+            ordered: &fixed.ordered,
+            params: &fixed.params,
             user_data: None,
             user_reads: BTreeMap::new(),
             samplers: Vec::new(),
-            descriptors: x
-                .res
-                .descriptors
-                .iter()
-                .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
-                .collect(),
-            scalar: x.res.scalar.iter().copied().collect(),
+            descriptors: &fixed.descriptors,
+            scalar: &fixed.scalar,
+            loaded_uses: &fixed.loaded_uses,
+            sampler_loads: &fixed.sampler_loads,
             numbers: OnceCell::new(),
-            readers: OnceCell::new(),
-            exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
-            interps: {
-                let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
-                // A first half whose result is also read as data (an f16 second half keeps
-                // the other half of its dst, PS_DeferredTextured): evaluated as the pair it
-                // starts. Approximate for those other bits (P0 + i P10 on the console); a
-                // first half only the second half reads is gone before lowering.
-                // Only in the second translation of a program the first
-                // one refused for it ([`with_first_half_pairs`]).
-                if FIRST_HALF_PAIRS.get() && std::env::var_os("CTAVI_FIRST_HALF").is_none_or(|v| v != "0") {
-                    for (_, i) in &x.io.interps {
-                        if let Interp::Interpolated { first, .. } = i {
-                            for s in first {
-                                m.entry(*s).or_insert(i);
-                            }
-                        }
-                    }
-                }
-                m
-            },
+            readers: &fixed.readers,
+            exports: &fixed.exports,
+            interps: &fixed.interps,
             centroid_inputs: HashSet::new(),
             handles: HashMap::new(),
             heap_indices: HashMap::new(),
@@ -2078,7 +2156,7 @@ impl<'a> Lower<'a> {
             mesh_counts,
             alloc_region,
             fence_only,
-            half_outputs: half_outputs(&x.native.io, &x.outputs),
+            half_outputs: &fixed.half_outputs,
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
                 HwStage::Ps | HwStage::Vs => MaskData::Host,
@@ -2087,18 +2165,7 @@ impl<'a> Lower<'a> {
             mask_ok: false,
             ballots: HashMap::new(),
             balloting: HashSet::new(),
-            def_block: p
-                .blocks
-                .iter()
-                .enumerate()
-                .flat_map(|(b, block)| {
-                    block
-                        .insts
-                        .iter()
-                        .flat_map(move |i| i.writes.iter().map(move |w| (w.1, b)))
-                        .chain(block.phis.iter().map(move |phi| (phi.value, b)))
-                })
-                .collect(),
+            def_block: &fixed.def_block,
             cur_ir: 0,
             sections: HashMap::new(),
             section_out: HashSet::new(),
@@ -3565,18 +3632,22 @@ impl<'a> Lower<'a> {
         // Indexed: a scan of the whole program per call, again for each move it follows,
         // took 39f0e9aeb156a61c (13890 blocks, 2453 descriptor loads) 25-45 s.
         let readers = self.readers.get_or_init(|| {
-            let mut readers: HashMap<Value, Vec<&'a Inst>> = HashMap::new();
-            for i in self.x.p.blocks.iter().flat_map(|b| &b.insts) {
-                for r in &i.reads {
-                    let at = readers.entry(r.1).or_default();
-                    if !at.last().is_some_and(|&l| std::ptr::eq(l, i)) {
-                        at.push(i);
+            let mut readers: HashMap<Value, Vec<Site>> = HashMap::new();
+            for (b, blk) in self.x.p.blocks.iter().enumerate() {
+                for (k, i) in blk.insts.iter().enumerate() {
+                    let site = (b, k);
+                    for r in &i.reads {
+                        let at = readers.entry(r.1).or_default();
+                        if at.last().copied() != Some(site) {
+                            at.push(site);
+                        }
                     }
                 }
             }
             readers
         });
-        readers.get(&v).into_iter().flatten().any(|i| {
+        readers.get(&v).into_iter().flatten().any(|&(b, k)| {
+            let i = &self.x.p.blocks[b].insts[k];
             let name = i.name();
             let moves = matches!(
                 name,

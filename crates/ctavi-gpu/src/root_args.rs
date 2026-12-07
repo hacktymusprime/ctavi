@@ -69,25 +69,37 @@ impl RootArgs {
         self.views.clear();
     }
 
-    /// Whether `values` must be set at `param` (from offset 0); noted as
-    /// held if so.
-    pub(crate) fn constants(&mut self, param: u32, values: &[u32]) -> bool {
+    /// The changed dword range to set at `param`, or an empty range when
+    /// `values` already matches what the host list holds.
+    pub(crate) fn constants_span(&mut self, param: u32, values: &[u32]) -> std::ops::Range<usize> {
         count(CONSTANTS_ASKED);
         match self.constants.iter_mut().find(|(p, _)| *p == param) {
-            Some((_, held)) if held.as_slice() == values => {
-                count(CONSTANTS_LEFT_OUT);
-                false
-            }
             Some((_, held)) => {
-                held.clear();
-                held.extend_from_slice(values);
-                true
+                let range = constant_span(Some(held.as_slice()), values);
+                if range.is_empty() {
+                    count(CONSTANTS_LEFT_OUT);
+                    return range;
+                }
+                if held.len() == values.len() {
+                    held[range.clone()].copy_from_slice(&values[range.clone()]);
+                } else {
+                    held.clear();
+                    held.extend_from_slice(values);
+                }
+                range
             }
             None => {
                 self.constants.push((param, values.to_vec()));
-                true
+                0..values.len()
             }
         }
+    }
+
+    /// Whether `values` must be set at `param` (from offset 0); noted as
+    /// held if so.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn constants(&mut self, param: u32, values: &[u32]) -> bool {
+        !self.constants_span(param, values).is_empty()
     }
 
     /// Whether the view or table `value` of `kind` must be set at `param`;
@@ -109,6 +121,23 @@ impl RootArgs {
             }
         }
     }
+}
+
+pub(crate) fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
+    let Some(old) = old.filter(|v| v.len() == new.len()) else {
+        return 0..new.len();
+    };
+    if old == new {
+        return 0..0;
+    }
+    let first = old.iter().zip(new).position(|(a, b)| a != b).unwrap();
+    let tail = old[first + 1..]
+        .iter()
+        .rev()
+        .zip(new.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    first..new.len() - tail
 }
 
 const CONSTANTS_ASKED: usize = 0;
@@ -191,5 +220,17 @@ mod tests {
         assert!(held.view(4, Kind::Srv, 0xA000)); // the title's view
         assert!(held.view(4, Kind::Srv, 0xB000)); // ours, same parameter
         assert!(held.view(4, Kind::Srv, 0xA000)); // the title's again: set
+    }
+
+    #[test]
+    fn constants_span_tracks_changed_word_range() {
+        let mut held = RootArgs::default();
+        assert_eq!(held.constants_span(0, &[1, 2, 3, 4]), 0..4);
+        assert_eq!(held.constants_span(0, &[1, 2, 3, 4]), 0..0);
+        assert_eq!(held.constants_span(0, &[1, 9, 3, 4]), 1..2);
+        assert_eq!(held.constants_span(0, &[1, 7, 3, 8]), 1..4);
+        assert_eq!(held.constants_span(0, &[1, 7, 3]), 0..3);
+        held.clear();
+        assert_eq!(held.constants_span(0, &[1, 7, 3]), 0..3);
     }
 }

@@ -3438,8 +3438,21 @@ impl Menu {
         // was refused, and the window closed before it could be read, 2026-11-27). A launcher that
         // fails keeps its window until Enter.
         let prompt = tr("menu.restart.failure_prompt").replace('\'', "''");
+        let changed = |var: &str| {
+            ITEMS
+                .iter()
+                .position(|item| item.var == var)
+                .is_some_and(|i| self.values.get(i) != self.launched.get(i))
+        };
+        let mut menu_env = String::new();
+        if !own_command && changed("CTAVI_MENU_FPS") {
+            menu_env.push_str("$env:CTAVI_FROM_MENU_FPS='1'; ");
+        }
+        if !own_command && changed(RT) {
+            menu_env.push_str("$env:CTAVI_FROM_MENU_RT='1'; ");
+        }
         let command = format!(
-            "Start-Sleep 3; {}& {play} {args}; if ($LASTEXITCODE) {{ Read-Host '{prompt}' }}",
+            "Start-Sleep 3; {menu_env}{}& {play} {args}; if ($LASTEXITCODE) {{ Read-Host '{prompt}' }}",
             then.switch()
         );
         let shell = format!(

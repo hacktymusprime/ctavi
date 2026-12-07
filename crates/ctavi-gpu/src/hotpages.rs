@@ -8,7 +8,7 @@
 //! [`every`] frames, the pages read most (bytes a frame, `crate::winreads`, less a share of
 //! the bytes the CPU writes into them a frame: a page on the card costs a send of what is
 //! written) move to tiles on the card, while the card has room under the line
-//! ([`room_tiles`]: the budget less `CTAVI_HOT_PAGES_HEADROOM_MB`, 500, and at most
+//! ([`room_tiles`]: the budget less `CTAVI_HOT_PAGES_HEADROOM_MB`, 420, and at most
 //! `CTAVI_HOT_PAGES_MB`, 1024), with hysteresis ([`select`]): a page goes to the card when it
 //! is read at least `CTAVI_HOT_PAGES_MIN_KB` (16) a frame and stays while it is read half that;
 //! a page waiting takes a hot page's place only when it is read twice as much. When the texture
@@ -48,10 +48,10 @@ fn cap() -> u64 {
     *N.get_or_init(|| env_u64("CTAVI_HOT_PAGES_MB", 1024) << 20)
 }
 
-/// What the card's use stays under the budget by (`CTAVI_HOT_PAGES_HEADROOM_MB`; 500).
+/// What the card's use stays under the budget by (`CTAVI_HOT_PAGES_HEADROOM_MB`; 420).
 fn headroom() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
-    *N.get_or_init(|| env_u64("CTAVI_HOT_PAGES_HEADROOM_MB", 500) << 20)
+    *N.get_or_init(|| env_u64("CTAVI_HOT_PAGES_HEADROOM_MB", 420) << 20)
 }
 
 /// Bytes a frame a page must be read to go to the card (`CTAVI_HOT_PAGES_MIN_KB`; 16).
@@ -178,17 +178,28 @@ pub(crate) fn room_tiles(hot: u64, spare: u64, memory: Option<[u64; 4]>, no_room
 /// compares real VRAM occupancy (less free blocks plus card copies of title buffers)
 /// against `budget - 256 MiB` without adding phantom `targets_room_kept` peak reserve
 /// that can trigger false emergency shedding when ~500 MiB is still free.
+#[cfg_attr(not(test), allow(dead_code))]
 fn textures_wait_terms(terms: [u64; 8], _headroom_bytes: u64) -> bool {
-    let [budget_mb, used_mb, blocks_mb, buffers_mb, _targets_mb, _, _, _] = terms;
-    let emergency_mb = budget_mb.saturating_sub(256);
+    textures_wait_terms_with(terms, _headroom_bytes, false)
+}
+
+fn textures_wait_terms_with(terms: [u64; 8], _headroom_bytes: u64, hwrt_on: bool) -> bool {
+    let [budget_mb, used_mb, blocks_mb, buffers_mb, targets_mb, _, _, _] = terms;
+    // Hardware RT holds ~1+ GiB of DXR acceleration-structure heaps in card VRAM;
+    // shed hot pages earlier and honour target reserve so card memory does not saturate.
+    let reserve_mb = if hwrt_on { 768 } else { 256 };
+    let emergency_mb = budget_mb.saturating_sub(reserve_mb);
     let weighed_mb = used_mb.saturating_sub(blocks_mb) + buffers_mb;
-    weighed_mb >= emergency_mb || used_mb.saturating_add(256) >= budget_mb
+    let rt_pressure = hwrt_on && weighed_mb.saturating_add(targets_mb) >= budget_mb.saturating_sub(512);
+    weighed_mb >= emergency_mb || used_mb.saturating_add(reserve_mb) >= budget_mb || rt_pressure
 }
 
 fn textures_wait(memory: Option<[u64; 4]>) -> bool {
+    let hwrt_on = crate::hwrt::active();
+    let reserve_bytes = if hwrt_on { 768 << 20 } else { 256 << 20 };
     match crate::resource::room_terms(memory) {
-        Some(terms) => textures_wait_terms(terms, headroom()),
-        None => memory.is_some_and(|[budget, used, ..]| used.saturating_add(256 << 20) >= budget),
+        Some(terms) => textures_wait_terms_with(terms, headroom(), hwrt_on),
+        None => memory.is_some_and(|[budget, used, ..]| used.saturating_add(reserve_bytes) >= budget),
     }
 }
 
@@ -410,5 +421,7 @@ mod tests {
         assert!(!textures_wait_terms([10_586, 10_090, 339, 0, 790, 8_469, 8_213, 2_246], headroom));
         assert!(textures_wait_terms([10_332, 10_200, 488, 0, 92, 8_782, 8_526, 2_308], headroom));
         assert!(textures_wait_terms([10_332, 10_150, 0, 0, 0, 8_782, 8_526, 2_308], headroom));
+        assert!(!textures_wait_terms_with([10_723, 9_960, 339, 325, 790, 9_114, 8_858, 2_246], headroom, false));
+        assert!(textures_wait_terms_with([10_723, 9_960, 339, 325, 790, 9_114, 8_858, 2_246], headroom, true));
     }
 }

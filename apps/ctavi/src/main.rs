@@ -30,7 +30,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use ctavi_core::i18n;
 
 /// The Direct3D 12 runtime this program asks Windows for: Microsoft's D3D12
@@ -87,7 +87,12 @@ fn exported_sdk_version(dll: &[u8]) -> Option<u32> {
         (0..sections).find_map(|i| {
             let s = table + i * 40;
             let (size, va, raw_size, raw) = (u32_at(s + 8)?, u32_at(s + 12)?, u32_at(s + 16)?, u32_at(s + 20)?);
-            (va <= rva && rva < va + size.max(raw_size)).then(|| (rva - va + raw) as usize)
+            let end = va.checked_add(size.max(raw_size))?;
+            if va <= rva && rva < end {
+                (rva - va).checked_add(raw).map(|off| off as usize)
+            } else {
+                None
+            }
         })
     };
     let exports = offset(u32_at(optional + 112)?)?;
@@ -618,6 +623,31 @@ fn with_play(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
     args
 }
 
+/// Parses `command_line`, recording whether `play --fps` was passed explicitly so
+/// an explicit CLI cap takes precedence over a saved F1 cap unless overridden by
+/// an F1 menu restart that just saved FPS/RT (`from_menu_fps`, `from_menu_rt`).
+fn parse_cli_from(
+    command_line: Vec<std::ffi::OsString>,
+    from_menu_fps: bool,
+    from_menu_rt: bool,
+) -> Result<Cli, clap::Error> {
+    let matches = Cli::command().try_get_matches_from(with_play(command_line))?;
+    let fps_explicit = matches
+        .subcommand_matches("play")
+        .and_then(|sub| sub.value_source("fps"))
+        == Some(clap::parser::ValueSource::CommandLine);
+    let mut cli = Cli::from_arg_matches(&matches)?;
+    #[cfg(windows)]
+    if let Command::Play(options) = &mut cli.command {
+        options.fps_explicit = fps_explicit && !from_menu_fps;
+        if from_menu_rt {
+            options.rt = None;
+        }
+    }
+    let _ = (fps_explicit, from_menu_fps, from_menu_rt);
+    Ok(cli)
+}
+
 fn main() -> Result<()> {
     let command_line: Vec<_> = std::env::args_os().collect();
     // Settings, saves and caches kept under the project's earlier name are found under this one.
@@ -683,7 +713,14 @@ fn main() -> Result<()> {
     // play's options. An error in what was given stays on screen in a console
     // of its own (a shortcut's), which otherwise closed before it could be read.
     let bare = command_line.len() == 1;
-    let parsed = Cli::try_parse_from(with_play(command_line));
+    #[cfg(windows)]
+    let (from_menu_fps, from_menu_rt) = (
+        std::env::var_os("CTAVI_FROM_MENU_FPS").is_some_and(|v| v == "1"),
+        std::env::var_os("CTAVI_FROM_MENU_RT").is_some_and(|v| v == "1"),
+    );
+    #[cfg(not(windows))]
+    let (from_menu_fps, from_menu_rt) = (false, false);
+    let parsed = parse_cli_from(command_line, from_menu_fps, from_menu_rt);
     let cli = match parsed {
         Ok(cli) => cli,
         Err(e) => {
@@ -1080,6 +1117,18 @@ mod tests {
         assert_eq!(with(&["ctavi", "--language=zh-CN", "--help"]), ["ctavi", "--language=zh-CN", "--help"]);
         assert_eq!(with(&["ctavi", "--language=zh-CN", "--set", "CTAVI_X=1"]), ["ctavi", "--language=zh-CN", "play", "--set", "CTAVI_X=1"]);
         assert!(Cli::try_parse_from(with(&["ctavi", "--set", "CTAVI_TEX_PARK_MAX_MB=3072"])).is_ok());
+
+        let parse = |args: &[&str], from_menu_fps: bool, from_menu_rt: bool| {
+            let cli = super::parse_cli_from(args.iter().map(Into::into).collect(), from_menu_fps, from_menu_rt).unwrap();
+            let Command::Play(p) = cli.command else { unreachable!() };
+            p
+        };
+        assert!(!parse(&["ctavi", "play"], false, false).fps_explicit);
+        assert!(parse(&["ctavi", "play", "--fps", "60"], false, false).fps_explicit);
+        assert!(!parse(&["ctavi", "play", "--fps", "60"], true, false).fps_explicit);
+        let with_rt = parse(&["ctavi", "play", "--fps", "60", "--rt", "hardware"], false, false);
+        assert_eq!(with_rt.rt.as_deref(), Some("hardware"));
+        assert!(parse(&["ctavi", "play", "--rt", "hardware"], false, true).rt.is_none());
     }
 
     fn parse_shader_jobs(args: &[&str], job_args: &[&str]) -> Result<Option<usize>, clap::Error> {
@@ -1228,6 +1277,20 @@ mod tests {
         }
         assert_eq!(super::exported_sdk_version(&[0u8; 64]), None);
         assert_eq!(super::exported_sdk_version(b"MZ"), None);
+        // Overlapping/wrapping section bounds must not panic or wrap around u32.
+        let mut pe = vec![0u8; 0x200];
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&120u16.to_le_bytes());
+        pe[0x98..0x9a].copy_from_slice(&0x20bu16.to_le_bytes());
+        pe[0x108..0x10c].copy_from_slice(&(u32::MAX - 4).to_le_bytes());
+        let sec = 0x98 + 120;
+        pe[sec + 8..sec + 12].copy_from_slice(&16u32.to_le_bytes());
+        pe[sec + 12..sec + 16].copy_from_slice(&(u32::MAX - 8).to_le_bytes());
+        pe[sec + 16..sec + 20].copy_from_slice(&16u32.to_le_bytes());
+        pe[sec + 20..sec + 24].copy_from_slice(&0x180u32.to_le_bytes());
+        assert_eq!(super::exported_sdk_version(&pe), None);
     }
 
     /// A copy of Windows' own Direct3D 12 beside the program is set aside for

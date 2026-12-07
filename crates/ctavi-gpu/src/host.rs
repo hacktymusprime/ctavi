@@ -634,6 +634,83 @@ fn residency_priority(
     (on_card && (flags & written).0 != 0).then_some(D3D12_RESIDENCY_PRIORITY_HIGH)
 }
 
+/// Midpoint between `D3D12_RESIDENCY_PRIORITY_NORMAL` and `D3D12_RESIDENCY_PRIORITY_HIGH`
+/// for shader-writable/card-resident buffers and CPU-visible `GPU_UPLOAD` allocations.
+pub(crate) const PRIORITY_ELEVATED: D3D12_RESIDENCY_PRIORITY = D3D12_RESIDENCY_PRIORITY(0x9000_0000_u32 as i32);
+
+fn residency_explicitly_off() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("CTAVI_RESIDENCY_PRIORITY").ok().is_some_and(|v| v.trim() == "0"))
+}
+
+fn residency_tier_enabled(
+    priority: D3D12_RESIDENCY_PRIORITY,
+    explicitly_off: bool,
+    high_on: bool,
+    hwrt_on: bool,
+) -> bool {
+    if explicitly_off {
+        return false;
+    }
+    priority == D3D12_RESIDENCY_PRIORITY_LOW || high_on || hwrt_on
+}
+
+fn set_residency_priority(
+    device: &ID3D12Device,
+    object: &impl Interface,
+    priority: D3D12_RESIDENCY_PRIORITY,
+) -> bool {
+    let (Ok(device1), Ok(pageable)) = (device.cast::<ID3D12Device1>(), object.cast::<ID3D12Pageable>()) else {
+        return false;
+    };
+    let objects = [Some(pageable)];
+    // SAFETY: one live object and one priority.
+    unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), &priority) }.is_ok()
+}
+
+fn prioritise_tier_with(
+    device: &ID3D12Device,
+    object: &impl Interface,
+    priority: D3D12_RESIDENCY_PRIORITY,
+    hwrt_on: bool,
+) {
+    if !residency_tier_enabled(
+        priority,
+        residency_explicitly_off(),
+        residency_priority_on(),
+        hwrt_on,
+    ) {
+        return;
+    }
+    static LOGGED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+    if set_residency_priority(device, object, priority) {
+        if priority == D3D12_RESIDENCY_PRIORITY_LOW && LOGGED[0].fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::info!("upload, readback and shared L0 staging buffers: low residency priority");
+        } else if priority == PRIORITY_ELEVATED && LOGGED[1].fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::info!("card buffers and CPU-visible VRAM: elevated residency priority");
+        } else if priority == D3D12_RESIDENCY_PRIORITY_HIGH && LOGGED[2].fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::info!("DXR acceleration-structure heaps and buffers: high residency priority");
+        }
+    }
+}
+
+/// Applies an explicit tiered WDDM residency priority (`HIGH`, [`PRIORITY_ELEVATED`],
+/// or `LOW`) to a committed resource or `ID3D12Heap`.
+pub(crate) fn prioritise_tier(
+    device: &ID3D12Device,
+    object: &impl Interface,
+    priority: D3D12_RESIDENCY_PRIORITY,
+) {
+    prioritise_tier_with(device, object, priority, crate::hwrt::active());
+}
+
+/// Applies `D3D12_RESIDENCY_PRIORITY_HIGH` for DXR acceleration-structure buffers
+/// and heaps without re-entering [`crate::hwrt::active`] while `HwRtManager`
+/// initializes.
+pub(crate) fn prioritise_hwrt(device: &ID3D12Device, object: &impl Interface) {
+    prioritise_tier_with(device, object, D3D12_RESIDENCY_PRIORITY_HIGH, true);
+}
+
 /// Gives new memory its residency priority ([`residency_priority`]): only
 /// committed resources (a heap's pieces share its priority, and blocks of
 /// textures stay normal). Failures change nothing and are not errors.
@@ -651,14 +728,7 @@ fn prioritise(device: &ID3D12Device, object: &impl Interface) {
     // SAFETY: a live resource.
     let flags = unsafe { resource.GetDesc() }.Flags;
     let Some(priority) = residency_priority(flags, heap.Type, heap.MemoryPoolPreference) else { return };
-    let (Ok(device1), Ok(pageable)) = (device.cast::<ID3D12Device1>(), resource.cast::<ID3D12Pageable>()) else {
-        return;
-    };
-    let objects = [Some(pageable)];
-    // SAFETY: one live object and one priority.
-    if unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), &priority) }.is_ok()
-        && GIVEN.fetch_add(1, Ordering::Relaxed) == 0
-    {
+    if set_residency_priority(device, &resource, priority) && GIVEN.fetch_add(1, Ordering::Relaxed) == 0 {
         tracing::info!("render targets, depth and memory shaders write: high residency priority");
     }
 }
@@ -676,13 +746,7 @@ pub(crate) fn prioritise_target_heap(device: &ID3D12Device, heap: &ID3D12Heap) {
     if !residency_priority_on() {
         return;
     }
-    let (Ok(device1), Ok(pageable)) = (device.cast::<ID3D12Device1>(), heap.cast::<ID3D12Pageable>()) else {
-        return;
-    };
-    let objects = [Some(pageable)];
-    let priority = D3D12_RESIDENCY_PRIORITY_HIGH;
-    // SAFETY: one live object and one priority.
-    if unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), &priority) }.is_ok()
+    if set_residency_priority(device, heap, D3D12_RESIDENCY_PRIORITY_HIGH)
         && GIVEN.fetch_add(1, Ordering::Relaxed) == 0
     {
         tracing::info!("aliased render targets' heaps: high residency priority");
@@ -2717,6 +2781,17 @@ mod tests {
     }
 
     #[test]
+    fn residency_tier_enabled_guards_staging_and_hwrt() {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW};
+        assert!(!super::residency_tier_enabled(D3D12_RESIDENCY_PRIORITY_LOW, true, true, true));
+        assert!(super::residency_tier_enabled(D3D12_RESIDENCY_PRIORITY_LOW, false, false, false));
+        assert!(!super::residency_tier_enabled(super::PRIORITY_ELEVATED, false, false, false));
+        assert!(super::residency_tier_enabled(super::PRIORITY_ELEVATED, false, false, true));
+        assert!(super::residency_tier_enabled(D3D12_RESIDENCY_PRIORITY_HIGH, false, false, true));
+        assert!(super::residency_tier_enabled(D3D12_RESIDENCY_PRIORITY_HIGH, false, true, false));
+    }
+
+    #[test]
     fn residency_priority_honors_override_and_ram_threshold() {
         assert!(!super::residency_priority_for(None, Some(16)));
         assert!(!super::residency_priority_for(None, Some(24)));
@@ -3823,9 +3898,24 @@ fn record_plane_pass(
         list.SetDescriptorHeaps(&[Some(heap.clone())]);
         heap.GetGPUDescriptorHandleForHeapStart()
     };
-    for slice in 0..u32::from(of.DepthOrArraySize) {
-        for mip in 0..u32::from(of.MipLevels) {
-            let slot = slice * u32::from(of.MipLevels) + mip;
+    let slices = u32::from(of.DepthOrArraySize);
+    let mips = u32::from(of.MipLevels);
+    if slices == 0 || mips == 0 {
+        return;
+    }
+    // Bind invariant root signature, PSO and topology once before the (slice, mip) loop
+    // instead of re-binding on every subresource.
+    // SAFETY: an open list; the pass's root signature and pipeline live for the process.
+    unsafe {
+        list.SetGraphicsRootSignature(&root);
+        list.SetPipelineState(&pipeline);
+        list.IASetPrimitiveTopology(
+            windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
+        );
+    }
+    for slice in 0..slices {
+        for mip in 0..mips {
+            let slot = slice * mips + mip;
             let target = D3D12_DEPTH_STENCIL_VIEW_DESC {
                 Format: format,
                 ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
@@ -3843,8 +3933,6 @@ fn record_plane_pass(
             let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: base.ptr + u64::from(slot) * u64::from(step) };
             // SAFETY: an open list, immutable SRV and live resources.
             unsafe {
-                list.SetGraphicsRootSignature(&root);
-                list.SetPipelineState(&pipeline);
                 list.SetGraphicsRootDescriptorTable(0, gpu);
                 list.OMSetRenderTargets(0, None, false, Some(&target));
                 list.RSSetViewports(&[D3D12_VIEWPORT {
@@ -3861,9 +3949,6 @@ fn record_plane_pass(
                     right: width as i32,
                     bottom: height as i32,
                 }]);
-                list.IASetPrimitiveTopology(
-                    windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
-                );
                 list.DrawInstanced(3, 1, 0, 0);
             }
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
@@ -3910,23 +3995,10 @@ fn record_twin_copy(
     // and from the buffer into the other texture, whole subresources both
     // times. In the depth texture the stencil plane's subresources follow
     // the depth plane's; the twin has the one plane.
-    let Some(host) = host() else { return };
-    // SAFETY: a live texture.
-    let of = unsafe { depth.GetDesc() };
-    let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
-    let mut rows = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); planes as usize];
-    // SAFETY: a plain query writing `planes` footprints.
-    unsafe {
-        host.device.GetCopyableFootprints(
-            &of,
-            planes,
-            planes,
-            0,
-            Some(rows.as_mut_ptr()),
-            None,
-            None,
-            None,
-        );
+    let rows = &twin.through_rows;
+    let planes = rows.len() as u32;
+    if planes == 0 {
+        return;
     }
     // A stencil plane's subresources follow the depth plane's; one plane
     // (`CTAVI_TWIN_VIA_BUFFER`) starts at 0 on both sides.
@@ -18078,6 +18150,7 @@ impl Host {
         match made {
             Ok(()) => {
                 if let Some(buffer) = &buffer {
+                    prioritise_tier(&self.device, buffer, D3D12_RESIDENCY_PRIORITY_LOW);
                     crate::residency::placed(buffer, size);
                     crate::cardledger::made(&self.device, buffer, crate::cardledger::Kind::Shared);
                 }
@@ -18192,6 +18265,7 @@ impl Host {
                 })
         }?;
         let buffer = buffer.ok_or_else(windows::core::Error::empty)?;
+        prioritise_tier(&self.device, &buffer, D3D12_RESIDENCY_PRIORITY_LOW);
         #[cfg(feature = "diagnostics")]
         crate::book::made(&buffer, || "an upload buffer".into());
         crate::residency::placed(&buffer, size);
@@ -18280,6 +18354,7 @@ impl Host {
                 MADE[0].fetch_add(1, Ordering::Relaxed);
                 MADE[1].fetch_add(size, Ordering::Relaxed);
                 if let Some(b) = &buffer {
+                    prioritise_tier(&self.device, b, D3D12_RESIDENCY_PRIORITY_LOW);
                     crate::cardledger::made(&self.device, b, crate::cardledger::Kind::Shared);
                 }
                 Ok((buffer.ok_or_else(windows::core::Error::empty)?, data.cast()))
@@ -21648,6 +21723,7 @@ impl Host {
         match made {
             Ok(()) => {
                 let buffer = buffer?;
+                prioritise_tier(&self.device, &buffer, D3D12_RESIDENCY_PRIORITY_LOW);
                 crate::residency::placed(&buffer, size);
                 crate::cardledger::made(&self.device, &buffer, crate::cardledger::Kind::OtherMapped);
                 Some((buffer, data.cast()))
@@ -21763,6 +21839,7 @@ impl Host {
         match made {
             Ok(()) => {
                 let buffer = buffer?;
+                prioritise_tier(&self.device, &buffer, PRIORITY_ELEVATED);
                 crate::residency::placed(&buffer, size);
                 crate::cardledger::made(&self.device, &buffer, crate::cardledger::Kind::OtherMapped);
                 Some((buffer, data.cast()))
@@ -21808,6 +21885,7 @@ impl Host {
     /// `D3D12_RESOURCE_STATE_COMMON` and its GPU virtual address.
     pub(crate) fn vram_buffer(&self, size: u64) -> Option<(ID3D12Resource, u64)> {
         let buffer = self.default_buffer_now(size, D3D12_RESOURCE_FLAG_NONE, "a read-only card buffer")?;
+        prioritise_tier(&self.device, &buffer, PRIORITY_ELEVATED);
         // SAFETY: committed buffer resource is live and sized at least 1 byte.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         Some((buffer, gpu))
@@ -22265,6 +22343,21 @@ pub(crate) fn transition(
                 Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                 StateBefore: before,
                 StateAfter: after,
+            }),
+        },
+    }
+}
+
+/// Resource-scoped aliasing barrier borrowing `after` without altering its COM refcount.
+pub(crate) fn aliasing_barrier(after: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                pResourceBefore: std::mem::ManuallyDrop::new(None),
+                // SAFETY: a borrowed pointer; the barrier never releases it.
+                pResourceAfter: unsafe { std::mem::transmute_copy(after) },
             }),
         },
     }

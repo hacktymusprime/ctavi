@@ -382,3 +382,8 @@ fn a_running_minimum_of_hit_distances_keeps_only_those_before_the_hit() {
         v.validate(&mut hs.dxil).expect("the lifted program validates");
     }
 }
+
+#[test]
+fn ray_query_const_flags_skip_procedural_primitives() {
+    assert_eq!(super::lower::rayquery::ray_flag::SKIP_PROCEDURAL_PRIMITIVES, 0x200);
+}

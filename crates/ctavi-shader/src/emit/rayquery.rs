@@ -32,7 +32,7 @@ use crate::native::{HwStage, RootType};
 use crate::structure::{Atom, Bool, LaneExit};
 
 /// DXR `RAY_FLAG_*` bit definitions (matches HLSL / D3D12).
-pub(super) mod ray_flag {
+pub(in crate::emit) mod ray_flag {
     pub const NONE: u32 = 0x00;
     pub const FORCE_OPAQUE: u32 = 0x01;
     pub const FORCE_NON_OPAQUE: u32 = 0x02;
@@ -41,6 +41,9 @@ pub(super) mod ray_flag {
     pub const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
     pub const CULL_OPAQUE: u32 = 0x40;
     pub const CULL_NON_OPAQUE: u32 = 0x80;
+    /// All DXR BLASes built by `ctavi-gpu::hwrt` hold triangles only, so setting
+    /// `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` lets the RT hardware take the triangle fast path.
+    pub const SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
 }
 
 /// Whether diagnostic lifting logs are enabled (`CTAVI_HW_RT_WHY=1`).
@@ -1326,7 +1329,7 @@ fn analyze_bvh64_structure(
     )?;
 
     // Combine constant ray flags.
-    let mut const_ray_flags = inst_block_info.cull_flags;
+    let mut const_ray_flags = inst_block_info.cull_flags | ray_flag::SKIP_PROCEDURAL_PRIMITIVES;
     if tri_info.callback.is_none() {
         const_ray_flags |= if tri_info.cull_non_opaque {
             ray_flag::CULL_NON_OPAQUE
@@ -1627,7 +1630,7 @@ fn analyze_bvh32_structure(
     )?;
 
     // Combine constant ray flags.
-    let mut const_ray_flags = inst_block_info.cull_flags;
+    let mut const_ray_flags = inst_block_info.cull_flags | ray_flag::SKIP_PROCEDURAL_PRIMITIVES;
     if tri_info.callback.is_none() {
         const_ray_flags |= if tri_info.cull_non_opaque {
             ray_flag::CULL_NON_OPAQUE
@@ -6940,21 +6943,26 @@ impl<'a> Lower<'a> {
         };
 
         // 3. Read ray parameters at `self.cur` (inside `header_block`).
+        let mut origin_bits = [rq; 3];
+        let mut dir_bits = [rq; 3];
         let mut origin = [rq; 3];
         let mut dir = [rq; 3];
         for c in 0..3 {
             let ov = self.i32_of(q.origin_vals[c]).map_err(fail)?;
             let dv = self.i32_of(q.dir_vals[c]).map_err(fail)?;
+            origin_bits[c] = ov;
+            dir_bits[c] = dv;
             origin[c] = self.as_float(ov);
             dir[c] = self.as_float(dv);
         }
         let tmax_i32 = self.i32_of(q.tmax_val).map_err(fail)?;
         let tmax = self.as_float(tmax_i32);
-        let tmin = match q.tmin {
-            TMin::Zero => self.s.m.f32(0.0f32.to_bits()),
+        let zero = self.s.m.i32(0);
+        let (tmin_i32, tmin) = match q.tmin {
+            TMin::Zero => (zero, self.s.m.f32(0.0f32.to_bits())),
             TMin::Value(v) => {
                 let tv = self.i32_of(v).map_err(fail)?;
-                self.as_float(tv)
+                (tv, self.as_float(tv))
             }
         };
         let entry_blk = self.cur;
@@ -6986,7 +6994,6 @@ impl<'a> Lower<'a> {
         // 3b. Optional per-lane active-mask guard (Template B wave-shared loops:
         //     skip `TraceRayInline` + `Proceed` for lanes whose bit in `s_active` is 0,
         //     preserving their pre-loop initial values in `merge_blk`!).
-        let zero = self.s.m.i32(0);
         let active_guard = if let Some(mask_v) = q.active_mask
             && let Some(&b_node) = self.x.st.masks.get(&mask_v)
             && self.x.st.bools.meet_seen(
@@ -7020,6 +7027,53 @@ impl<'a> Lower<'a> {
         };
 
         let trace_c = self.cur;
+
+        // 3c. Sanitize RayDesc inputs per DXR 1.1: non-finite (NaN/Inf) ray
+        //     components, negative TMin, TMax < TMin, or a zero-length direction
+        //     are undefined in hardware RT traversal. Replace any invalid ray with
+        //     a valid finite zero-mask ray so hardware RT cleanly misses all hits.
+        let k_abs = self.s.m.i32(0x7FFF_FFFF);
+        let k_exp = self.s.m.i32(0x7F80_0000);
+        let mut any_nonfinite = self.s.m.bool(false);
+        for bits in [
+            origin_bits[0],
+            origin_bits[1],
+            origin_bits[2],
+            dir_bits[0],
+            dir_bits[1],
+            dir_bits[2],
+            tmin_i32,
+            tmax_i32,
+        ] {
+            let mag = self.s.m.bin(trace_c, Bin::And, bits, k_abs);
+            let bad_f = self.s.m.cmp(trace_c, pred::IUGE, mag, k_exp);
+            any_nonfinite = self.s.m.bin(trace_c, Bin::Or, any_nonfinite, bad_f);
+        }
+        let d01 = self.s.m.bin(trace_c, Bin::Or, dir_bits[0], dir_bits[1]);
+        let d012 = self.s.m.bin(trace_c, Bin::Or, d01, dir_bits[2]);
+        let d_mag = self.s.m.bin(trace_c, Bin::And, d012, k_abs);
+        let zero_dir = self.s.m.cmp(trace_c, pred::EQ, d_mag, zero);
+        let f0 = self.s.m.f32(0.0f32.to_bits());
+        let f1 = self.s.m.f32(1.0f32.to_bits());
+        let neg_tmin = self.s.m.cmp(trace_c, pred::OLT, tmin, f0);
+        let bad_range = self.s.m.cmp(trace_c, pred::OLT, tmax, tmin);
+        let bad1 = self.s.m.bin(trace_c, Bin::Or, any_nonfinite, zero_dir);
+        let bad2 = self.s.m.bin(trace_c, Bin::Or, neg_tmin, bad_range);
+        let bad_ray = self.s.m.bin(trace_c, Bin::Or, bad1, bad2);
+
+        let origin = [
+            self.s.m.select(trace_c, bad_ray, f0, origin[0]),
+            self.s.m.select(trace_c, bad_ray, f0, origin[1]),
+            self.s.m.select(trace_c, bad_ray, f0, origin[2]),
+        ];
+        let dir = [
+            self.s.m.select(trace_c, bad_ray, f0, dir[0]),
+            self.s.m.select(trace_c, bad_ray, f0, dir[1]),
+            self.s.m.select(trace_c, bad_ray, f1, dir[2]),
+        ];
+        let tmin = self.s.m.select(trace_c, bad_ray, f0, tmin);
+        let tmax = self.s.m.select(trace_c, bad_ray, f0, tmax);
+        let instance_mask = self.s.m.select(trace_c, bad_ray, zero, instance_mask);
 
         // 4. Emit `dx.op.rayQuery_TraceRayInline`!
         let dyn_flags = match q.dyn_ray_flags {

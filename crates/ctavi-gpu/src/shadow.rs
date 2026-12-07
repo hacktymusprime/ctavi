@@ -7862,10 +7862,16 @@ pub(crate) fn let_go_idle() {
             idle_ms = idle_ms.min(shared_ms);
         }
         let card_ms = card_windows_idle_ms();
+        // With the card's memory near budget, card-backed windows give back their room after 2 s idle
+        // instead of waiting for CTAVI_CARD_WINDOWS_IDLE_MS (e.g. 10 s), preventing hotpages starvation.
+        let vram_tight = host().and_then(|h| h.video_memory()).is_some_and(|[b, u, ..]| b > 0 && u + (512 << 20) >= b);
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
-                let ms = if card_ms > 0 && s.card.is_some() { idle_ms.min(card_ms) } else { idle_ms };
+                let mut ms = if card_ms > 0 && s.card.is_some() { idle_ms.min(card_ms) } else { idle_ms };
+                if vram_tight && s.card.is_some() {
+                    ms = ms.min(2_000);
+                }
                 Arc::strong_count(s) == 1
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1

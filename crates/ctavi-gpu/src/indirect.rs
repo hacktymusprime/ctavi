@@ -80,6 +80,7 @@ static const uint GROUPS = 1u << 20;
 // crosses the bus on a card of its own.
 groupshared uint costs[64];
 groupshared uint fits[64];
+groupshared uint group_all_fit;
 groupshared uint largest_asked;
 groupshared uint all_asked;
 [RootSignature(RS)]
@@ -100,6 +101,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint2 draw_counts = uint2(0, 0);
     uint3 groups = uint3(0, 0, 0);
     if (gi == 0) {
+        group_all_fit = 0;
         largest_asked = 0;
         all_asked = 0;
     }
@@ -155,40 +157,69 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint first = id.x - gi;
     uint n = eff_count > first ? min(64u, eff_count - first) : 0u;
     if (gi == 0 && n > 0) {
-        // What the records charge, from `before` on, in lane order: a
-        // record that does not fit whole runs empty and takes the rest
-        // (`rest`).
-        // Only the group's own records are walked (one, clamped alone).
-        uint before;
-        budget.InterlockedOr(0, 0, before);
-        [allow_uav_condition]
-        while (before < BUDGET) {
-            uint next = before;
-            for (uint j = 0; j < n; j++) {
-                uint c = costs[j];
-                if (c > 0 && next < BUDGET) {
-                    next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
-                }
+        // Pre-sum the group's cost once, breaking immediately with sticky
+        // `BUDGET + 1u` on overflow so `BUDGET - total_cost` can never
+        // underflow or wrap 32-bit unsigned arithmetic. When the whole group
+        // fits, the CAS retries in O(1) and skips the per-record `fits[]`
+        // pass; otherwise we fall back to the exact lane-order saturating walk.
+        uint total_cost = 0;
+        uint all_biggest = 0;
+        for (uint j = 0; j < n; j++) {
+            uint c = costs[j];
+            if (c > BUDGET - total_cost) {
+                total_cost = BUDGET + 1u;
+                break;
             }
-            if (next == before) break;
-            uint prev;
-            budget.InterlockedCompareExchange(0, before, next, prev);
-            if (prev == before) break;
-            before = prev;
+            total_cost += c;
+            all_biggest = max(all_biggest, c);
         }
-        uint at = before;
         uint refused = 0;
         uint biggest = 0;
-        for (uint k = 0; k < n; k++) {
-            uint c = costs[k];
-            uint fit = 1;
-            if (c > 0) {
-                fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
-                at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
-                refused += 1 - fit;
-                biggest = max(biggest, c);
+        if (total_cost == 0) {
+            group_all_fit = 1u;
+        } else {
+            uint before;
+            budget.InterlockedOr(0, 0, before);
+            bool all_fit = false;
+            [allow_uav_condition]
+            while (before < BUDGET) {
+                uint next;
+                if (total_cost <= BUDGET - before) {
+                    next = before + total_cost;
+                    all_fit = true;
+                } else {
+                    all_fit = false;
+                    next = before;
+                    for (uint j = 0; j < n; j++) {
+                        uint c = costs[j];
+                        if (c > 0 && next < BUDGET) {
+                            next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
+                        }
+                    }
+                }
+                if (next == before) break;
+                uint prev;
+                budget.InterlockedCompareExchange(0, before, next, prev);
+                if (prev == before) break;
+                before = prev;
             }
-            fits[k] = fit;
+            if (all_fit && before < BUDGET) {
+                group_all_fit = 1u;
+                biggest = all_biggest;
+            } else {
+                uint at = before;
+                for (uint k = 0; k < n; k++) {
+                    uint c = costs[k];
+                    uint fit = 1;
+                    if (c > 0) {
+                        fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
+                        at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
+                        refused += 1 - fit;
+                        biggest = max(biggest, c);
+                    }
+                    fits[k] = fit;
+                }
+            }
         }
         // Diagnostics: the records that run empty for want of budget, and
         // the largest cost there was (small ones are not told).
@@ -209,7 +240,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (!active) {
         return;
     }
-    bool over = fits[gi] == 0;
+    bool over = group_all_fit == 0u && fits[gi] == 0u;
     if (kind <= 1) {
         if (over) {
             draw_counts = uint2(0, 0);

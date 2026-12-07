@@ -954,6 +954,17 @@ struct Scheduler {
 const COST: [u64; 3] = [100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
+/// Maximum smaller requests that may bypass a blocked minimum-virtual-time
+/// winner when `CTAVI_DSTORAGE_STAGING_NEXT=1`, before `Lanes::start` pauses
+/// bypasses so in-flight staging drains.
+const MAX_HOL_BYPASS: usize = 4;
+
+#[derive(Clone, Copy)]
+struct BlockedWinner {
+    lane: u64,
+    seq: u64,
+    bypasses: usize,
+}
 
 struct Lanes {
     lanes: HashMap<u64, Lane>,
@@ -967,6 +978,8 @@ struct Lanes {
     starved: bool,
     /// [`staging_next`].
     next: bool,
+    /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
+    blocked: Option<BlockedWinner>,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -1027,6 +1040,40 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
+#[cfg(windows)]
+fn total_ram_gib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `dwLength` is initialized to the struct size and Windows fills the buffer.
+    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem.ullTotalPhys >> 30)
+}
+
+#[cfg(not(windows))]
+fn total_ram_gib() -> Option<u64> {
+    None
+}
+
+/// Physical-RAM worker tiers matching `ctavi_gpu::pipeline::make::memory_cap`.
+/// Prevents excessive worker/allocator pressure on 16-32 GiB systems when
+/// `CTAVI_DSTORAGE_WORKERS` is unset.
+fn memory_cap(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(gb) if gb <= 16 => 4,
+        Some(gb) if gb <= 24 => 6,
+        Some(gb) if gb <= 32 => 12,
+        Some(gb) if gb <= 64 => 16,
+        Some(_) => 24,
+        None => 8,
+    }
+}
+
+fn dstorage_workers_for(ram_gib: Option<u64>, count: usize) -> usize {
+    count.max(1).min(memory_cap(ram_gib))
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -1041,6 +1088,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             staging: STAGING,
             starved: false,
             next: staging_next(),
+            blocked: None,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
@@ -1073,10 +1121,11 @@ fn scheduler() -> Option<&'static Scheduler> {
         let all = std::thread::available_parallelism().map_or(4, |n| n.get());
         let free = ctavi_gpu::off_the_frames_cores();
         let shared = free >= all;
+        let ram_gib = total_ram_gib();
         let workers = match number("CTAVI_DSTORAGE_WORKERS") {
             Some(n) if n > 0 => n as usize,
-            _ if shared => shared_workers(all),
-            _ => free,
+            _ if shared => dstorage_workers_for(ram_gib, shared_workers(all)),
+            _ => dstorage_workers_for(ram_gib, free),
         };
         let priority = number("CTAVI_DSTORAGE_PRIORITY").map_or(if shared { 0 } else { -1 }, |p| p.clamp(-2, 2));
         let started = (0..workers)
@@ -1555,19 +1604,50 @@ impl Lanes {
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any).
     fn start(&mut self) -> Option<Job> {
+        if let Some(blocked) = self.blocked {
+            let still_front = self
+                .lanes
+                .get(&blocked.lane)
+                .and_then(|l| l.reads.front())
+                .is_some_and(|(seq, ..)| *seq == blocked.seq);
+            if !still_front {
+                self.blocked = None;
+            }
+        }
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, mut id) = busy()
+        let (_, winner_seq, winner_id) = busy()
             .filter(|(_, l)| l.class == class)
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
-        if self.next
-            && !self.fits(id)
-            && let Some(other) = self.fitting()
-        {
-            // The head left behind is tried again at the next finish.
-            self.starved = true;
-            id = other;
+        let mut id = winner_id;
+        if self.fits(winner_id) {
+            if self.blocked.is_some_and(|b| b.seq == winner_seq) {
+                self.blocked = None;
+            }
+        } else if self.next {
+            let bypasses = self.blocked.map_or(0, |b| b.bypasses);
+            if self.blocked.is_none_or(|b| b.seq != winner_seq) {
+                self.blocked = Some(BlockedWinner {
+                    lane: winner_id,
+                    seq: winner_seq,
+                    bypasses,
+                });
+            }
+            if bypasses >= MAX_HOL_BYPASS {
+                self.starved = true;
+                self.refused += 1;
+                return None;
+            }
+            if let Some(other) = self.fitting() {
+                // The head left behind is tried again at the next finish, bounded
+                // by `MAX_HOL_BYPASS` so sustained small reads cannot starve it.
+                if let Some(blocked) = &mut self.blocked {
+                    blocked.bypasses += 1;
+                }
+                self.starved = true;
+                id = other;
+            }
         }
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
@@ -4066,6 +4146,7 @@ mod tests {
             staging,
             starved: false,
             next: false,
+            blocked: None,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
@@ -4172,6 +4253,55 @@ mod tests {
             l.finish(first, Ok(()));
             assert_eq!(l.start().unwrap().lane, 0);
         }
+    }
+
+    #[test]
+    fn dstorage_workers_are_capped_by_installed_memory() {
+        use super::dstorage_workers_for;
+        assert_eq!(dstorage_workers_for(Some(15), 16), 4);
+        assert_eq!(dstorage_workers_for(Some(16), 16), 4);
+        assert_eq!(dstorage_workers_for(Some(17), 16), 6);
+        assert_eq!(dstorage_workers_for(Some(24), 16), 6);
+        assert_eq!(dstorage_workers_for(Some(25), 16), 12);
+        assert_eq!(dstorage_workers_for(Some(32), 16), 12);
+        assert_eq!(dstorage_workers_for(Some(33), 32), 16);
+        assert_eq!(dstorage_workers_for(Some(64), 32), 16);
+        assert_eq!(dstorage_workers_for(Some(65), 32), 24);
+        assert_eq!(dstorage_workers_for(None, 12), 8);
+        assert_eq!(dstorage_workers_for(Some(32), 4), 4);
+        assert_eq!(dstorage_workers_for(Some(16), 0), 1);
+    }
+
+    #[test]
+    fn next_mode_bounds_hol_bypasses() {
+        let mut l = lanes(100);
+        l.next = true;
+        l.lanes.insert(0, Lane::new(1, 64));
+        l.lanes.insert(1, Lane::new(1, 64));
+        read(&mut l, 0, ZLIB, 50);
+        read(&mut l, 0, ZLIB, 80);
+        for _ in 0..8 {
+            read(&mut l, 1, ZLIB, 10);
+        }
+        l.submit(0, false);
+        l.submit(1, false);
+        let hold = l.start().unwrap();
+        assert_eq!(hold.lane, 0);
+        // Push lane 1's clock past lane 0's so lane 0 remains the min-virtual-time winner.
+        l.lanes.get_mut(&1).unwrap().clock = 1000;
+        let mut bypasses = 0;
+        for _ in 0..8 {
+            if let Some(job) = l.start() {
+                assert_eq!(job.lane, 1);
+                bypasses += 1;
+                l.finish(job, Ok(()));
+            } else {
+                break;
+            }
+        }
+        assert_eq!(bypasses, super::MAX_HOL_BYPASS);
+        l.finish(hold, Ok(()));
+        assert_eq!(l.start().unwrap().lane, 0);
     }
 
     #[test]
