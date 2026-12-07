@@ -23,7 +23,7 @@
 use std::collections::HashMap;
 
 use crate::gfx10::{Fields, Operand};
-use crate::ir::{Program, Reg};
+use crate::ir::{EXEC, Program, Reg, Value};
 use crate::structure::{Bool, Meets, Structured};
 
 /// Whether runs of one-half LDS accesses share a meeting: only with `CTAVI_LDS_BATCH=1`.
@@ -45,6 +45,65 @@ thread_local! {
     pub(crate) static LAST: std::cell::RefCell<Vec<(usize, u8)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Returns `(mask_value, half)` when `inst` compares `v0` (thread X) with a small constant so
+/// that every passing lane lies in one 32-lane half of its console wave (`0`: `0..31`, `1`: `32..63`).
+fn compare_half(inst: &crate::ir::Inst, v0: Value, threads_x: u32) -> Option<(Value, u8)> {
+    let Fields::Valu(v) = &inst.fields else {
+        return None;
+    };
+    let (is_cmpx, rest) = match inst.name().strip_prefix("v_cmpx_") {
+        Some(r) => (true, r),
+        None => (false, inst.name().strip_prefix("v_cmp_")?),
+    };
+    let (op, signed) = match rest.strip_suffix("_u32") {
+        Some(op) => (op, false),
+        None => (rest.strip_suffix("_i32")?, true),
+    };
+    if v.dpp.is_some() || v.sdwa.is_some() || v.neg != 0 || v.abs != 0 {
+        return None;
+    }
+    if signed && threads_x > i32::MAX as u32 {
+        return None;
+    }
+    let constant = |operand: &Operand| match *operand {
+        Operand::Const(c) => crate::resource::inline(c),
+        Operand::Literal(x) => Some(x),
+        _ => None,
+    };
+    let thread = |operand: &Operand| matches!(*operand, Operand::Vector { reg: 0, .. }) && inst.read(Reg::V(0)) == Some(v0);
+    let (cmp, k) = match v.src.as_slice() {
+        [a, b, ..] if thread(b) => match (constant(a), op) {
+            (Some(k), "gt") => ("lt", k),
+            (Some(k), "lt") => ("gt", k),
+            (Some(k), "ge") => ("le", k),
+            (Some(k), "le") => ("ge", k),
+            (Some(k), "eq") => ("eq", k),
+            _ => return None,
+        },
+        [a, b, ..] if thread(a) => (op, constant(b)?),
+        _ => return None,
+    };
+    let half = match cmp {
+        "eq" if !signed || k <= i32::MAX as u32 => (k % 64 / 32) as u8,
+        // `v0` is unsigned `0..threads_x`; `0..31` is always half 0 of wave 0 regardless of X width.
+        "lt" if k <= 32 => 0,
+        "le" if k <= 31 => 0,
+        // Above 31 belongs exclusively to half 1 (`32..63`) only when wave 0 is the only X wave.
+        "gt" if threads_x == 64 && (31..64).contains(&k) => 1,
+        "ge" if threads_x == 64 && (32..64).contains(&k) => 1,
+        _ => return None,
+    };
+    let low = if is_cmpx {
+        inst.write(Reg::S(EXEC))?
+    } else {
+        let Some(Operand::Scalar { code, .. }) = v.dst else {
+            return None;
+        };
+        inst.write(Reg::S(code))?
+    };
+    Some((low, half))
+}
+
 /// The LDS accesses (block, instruction) that only lanes of one half of the console wave make,
 /// with that half (0: lanes 0..31, 1: lanes 32..63). Empty unless [`on`] and a console wave64
 /// compute program with groups of `threads` whose first dimension is a multiple of 64.
@@ -56,30 +115,16 @@ pub(super) fn one_half(p: &Program, st: &Structured, threads: [u32; 3]) -> HashM
     let Some(&(_, v0)) = p.inputs.iter().find(|(r, _)| *r == Reg::V(0)) else {
         return out;
     };
-    // the lane bits of compares `v0 == k`, with k's half
-    let mut tests: Vec<(Bool, u8)> = Vec::new();
-    for inst in p.blocks.iter().flat_map(|b| &b.insts) {
-        let Fields::Valu(v) = &inst.fields else { continue };
-        if !matches!(inst.name(), "v_cmp_eq_u32" | "v_cmp_eq_i32") || v.dpp.is_some() || v.sdwa.is_some() || v.neg != 0 || v.abs != 0 {
-            continue;
-        }
-        let constant = |op: &Operand| match *op {
-            Operand::Const(c) => crate::resource::inline(c),
-            Operand::Literal(x) => Some(x),
-            _ => None,
-        };
-        let thread = |op: &Operand| matches!(*op, Operand::Vector { reg: 0, .. }) && inst.read(Reg::V(0)) == Some(v0);
-        let k = match v.src.as_slice() {
-            [a, b, ..] if thread(b) => constant(a),
-            [a, b, ..] if thread(a) => constant(b),
-            _ => None,
-        };
-        let Some(k) = k else { continue };
-        let Some(Operand::Scalar { code, .. }) = v.dst else { continue };
-        let Some(low) = inst.write(Reg::S(code)) else { continue };
-        let Some(&bit) = st.masks.get(&low) else { continue };
-        tests.push((bit, (k % 64 / 32) as u8));
-    }
+    let tests: Vec<(Bool, u8)> = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|inst| {
+            let (low, half) = compare_half(inst, v0, threads[0])?;
+            let &bit = st.masks.get(&low)?;
+            Some((bit, half))
+        })
+        .collect();
     if tests.is_empty() {
         return out;
     }

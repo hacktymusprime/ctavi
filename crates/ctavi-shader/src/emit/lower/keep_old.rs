@@ -83,7 +83,9 @@ enum Use {
 }
 
 /// Values followed per guarded write before it is refused.
-const BUDGET: usize = 4096;
+const BUDGET: usize = 256;
+/// Maximum stacked guard conditions tracked along one chain.
+const MAX_GUARDS: usize = 8;
 
 /// Whether `inst` may read a VGPR of another lane than its own (or let a lane's register decide
 /// another lane's result).
@@ -189,10 +191,11 @@ pub(super) fn free_writes_of(p: &Program, st: &Structured) -> HashSet<Value> {
                     continue;
                 }
                 let mut budget = BUDGET;
+                let mut memo = HashSet::new();
                 #[cfg(test)]
                 TRACING.set(TRACE.get() == Some(inst.machine.offset));
                 trace!("keep_old: write {:#x} {reg:?} guard {g:?}", inst.machine.offset);
-                let ok = unread(p, st, &uses, &rpo, w, &[(g, false)], &mut budget, &mut meets);
+                let ok = unread(p, st, &uses, &rpo, w, &[(g, false)], &mut budget, &mut meets, &mut memo);
                 if ok {
                     free.insert(w);
                 }
@@ -220,12 +223,20 @@ fn unread(
     bad: &[(Bool, bool)],
     budget: &mut usize,
     meets: &mut Meets,
+    seen: &mut HashSet<(Value, Vec<(Bool, bool)>)>,
 ) -> bool {
-    if *budget == 0 {
+    if bad.len() > MAX_GUARDS || *budget == 0 {
         return false;
     }
+    let key = (v, bad.to_vec());
+    if seen.contains(&key) {
+        return true;
+    }
     *budget -= 1;
-    let Some(list) = uses.get(&v) else { return true };
+    let Some(list) = uses.get(&v) else {
+        seen.insert(key);
+        return true;
+    };
     trace!("keep_old:  value {v:?} bad {bad:?}: {} uses", list.len());
     for &u in list {
         trace!("keep_old:   use {u:?} at {:#x}", match u {
@@ -240,7 +251,7 @@ fn unread(
                     // a back edge (or a block not reached): not followed
                     return false;
                 }
-                if !unread(p, st, uses, rpo, block.phis[k].value, bad, budget, meets) {
+                if !unread(p, st, uses, rpo, block.phis[k].value, bad, budget, meets, seen) {
                     return false;
                 }
             }
@@ -262,7 +273,7 @@ fn unread(
                     let Some(g) = guard else { continue };
                     let mut more = bad.to_vec();
                     more.push((g, false));
-                    if !unread(p, st, uses, rpo, next, &more, budget, meets) {
+                    if !unread(p, st, uses, rpo, next, &more, budget, meets, seen) {
                         return false;
                     }
                     continue;
@@ -281,12 +292,13 @@ fn unread(
                 // (a bad lane that gets here does not run it, and keeps `v` in what it writes)
                 if let Some(next) = result
                     && guard.is_some()
-                    && !unread(p, st, uses, rpo, next, bad, budget, meets)
+                    && !unread(p, st, uses, rpo, next, bad, budget, meets, seen)
                 {
                     return false;
                 }
             }
         }
     }
+    seen.insert(key);
     true
 }

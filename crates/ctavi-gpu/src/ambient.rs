@@ -429,17 +429,23 @@ void keep(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     radiance.GetDimensions(w, h);
     float3 sum = 0;
-    for (uint y = 0; y < 5; y++) for (uint x = 0; x < 5; x++) {
-        uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
+    for (uint y = 0; y < 10; y++) for (uint x = 0; x < 10; x++) {
+        uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 10.0) * float2(w, h) / float2(CX, CY));
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
         // Lamps and glints count, but not for everything.
         c /= max(1.0, dot(c, LUMA) / 20.0);
         // Not the stand-in's own light, reflected (`once`).
-        float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
+        uint2 sxy = uint2(x >> 1, y >> 1);
+        float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + sxy.y * 5 + sxy.x];
         sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
     }
-    cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
+    uint idx = at.y * CX + at.x;
+    float3 cur = sum / 100.0;
+    float4 prev = cells[idx];
+    float3 prev_rgb = (any(isnan(prev.rgb)) || any(isinf(prev.rgb))) ? 0.0 : max(prev.rgb, 0.0);
+    // Damp single-frame subpixel aliasing on small distant night lights while keeping camera pans responsive.
+    cells[idx] = float4(prev.a > 0.0 ? lerp(prev_rgb, cur, 0.35) : cur, 1.0);
 }
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
@@ -458,7 +464,17 @@ void mean() {
 [numthreads(8, 4, 1)]
 void place(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
-    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
+    float3 p_sum = 0;
+    float count = 0;
+    float3 center = seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
+    for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+        float3 s = seen(int2((float2(at.xy) + 0.5 + float2(dx, dy) * 0.25) * size / float2(CX, CY)), size);
+        if (s.z < 999.0) {
+            p_sum += s;
+            count += 1.0;
+        }
+    }
+    float3 p = count > 0.0 ? (p_sum / count) : center;
     cells[CELLS + 1 + at.y * CX + at.x] = float4(p, p.z * p.z);
 }
 #endif

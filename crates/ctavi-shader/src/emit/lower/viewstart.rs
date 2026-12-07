@@ -57,9 +57,7 @@ impl Lower<'_> {
         let h = self.s.root_srv_handle(srv);
         let (u, mask, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i8(1), self.s.m.i32(4));
         let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, byte, u, mask, align]);
-        if view_start_remainder() {
-            self.s.m.tag(r, Tag::ViewMetadata);
-        }
+        self.s.m.tag(r, Tag::ViewMetadata);
         let f = self.s.m.extract(c, r, 0);
         self.as_int(f)
     }

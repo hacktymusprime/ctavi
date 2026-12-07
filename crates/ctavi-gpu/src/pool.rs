@@ -179,17 +179,33 @@ fn trim_ms() -> u64 {
 }
 
 /// The card's memory above which no empty texture block is kept
-/// (`CTAVI_POOL_TRIM_CARD_MB`, else 10,000 MB).
-fn card_target() -> u64 {
-    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+/// (`CTAVI_POOL_TRIM_CARD_MB`, else 85 % of the card's budget up to
+/// 10,000 MB).
+fn explicit_card_target() -> Option<u64> {
+    static BYTES: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *BYTES.get_or_init(|| {
-        std::env::var("CTAVI_POOL_TRIM_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(10_000) << 20
+        std::env::var("CTAVI_POOL_TRIM_CARD_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| mb << 20)
     })
 }
 
-/// Whether the process uses more of the card's own memory than [`card_target`].
+fn card_target() -> u64 {
+    explicit_card_target().unwrap_or(10_000 << 20)
+}
+
+fn card_target_for(budget: u64) -> u64 {
+    if let Some(target) = explicit_card_target() {
+        return target;
+    }
+    let ceiling = card_target();
+    if budget == 0 { ceiling } else { (budget.saturating_mul(85) / 100).min(ceiling) }
+}
+
+/// Whether the process uses more of the card's own memory than [`card_target_for`].
 fn card_over_target(memory: Option<[u64; 4]>) -> bool {
-    memory.is_some_and(|[_, used, ..]| used > card_target())
+    memory.is_some_and(|[budget, used, ..]| used > card_target_for(budget))
 }
 
 /// The empty blocks `pool` keeps now of the `limit` the rules give
@@ -3638,6 +3654,10 @@ mod tests {
         assert!(!card_over_target(None));
         assert!(!card_over_target(Some([12 << 30, card_target(), 0, 0])));
         assert!(card_over_target(Some([12 << 30, card_target() + 1, 0, 0])));
+        let smaller_target = card_target_for(10 << 30);
+        assert!(smaller_target < card_target());
+        assert!(!card_over_target(Some([10 << 30, smaller_target, 0, 0])));
+        assert!(card_over_target(Some([10 << 30, smaller_target + 1, 0, 0])));
     }
 
     #[test]

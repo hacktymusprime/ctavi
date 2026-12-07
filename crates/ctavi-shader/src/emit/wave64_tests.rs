@@ -4252,6 +4252,96 @@ fn wave64_uav_order_negative_controls_and_divergent_safety() {
     }
 }
 
+/// Consecutive `ds_read*` instructions in pair-meeting form share one `meet_pair` at the first read,
+/// while intervening `ds_write*` and `s_barrier` re-arm meetings and preserve bit-exact GPU execution.
+#[test]
+fn pair_meetings_coalesce_consecutive_lds_reads_and_preserve_hw_parity() {
+    let v_lshlrev_k = |d: u8, sh: u8, s: u8| {
+        0x3400_0000 | (u32::from(d) << 17) | (u32::from(s) << 9) | u32::from(128 + sh)
+    };
+    let v_add_k = |d: u8, k: u8, s: u8| {
+        0x4A00_0000 | (u32::from(d) << 17) | (u32::from(s) << 9) | u32::from(128 + k)
+    };
+    let v_add_vv = |d: u8, a: u8, b: u8| {
+        0x4A00_0000 | (u32::from(d) << 17) | (u32::from(b) << 9) | (256 + u32::from(a))
+    };
+    let v_xor_k = |d: u8, k: u8| 0x3A00_0000 | (u32::from(d) << 17) | u32::from(128 + k);
+
+    let mut words = vec![
+        0x7D88_0000,          // v_cmp_gt_u32 vcc, s0, v0 (forces console wave_size(32) + pair meetings)
+        0xBE87_106A,          // s_bcnt1_i32_b64 s7, vcc (64 in wave 0, 0 in wave 1)
+        v_lshlrev_k(2, 2, 0), // v2 = tid * 4
+        v_add_k(3, 1, 0),     // v3 = tid + 1
+    ];
+    // W: lds[tid * 4] = tid + 1
+    words.extend(ds_enc_w(0x0d, 0, 0, 2, 3, 0, 0));
+    // R1, R2, R3: three consecutive LDS reads (cross-half, intra-half, neighbor).
+    words.push(v_xor_k(4, 32));
+    words.push(v_lshlrev_k(4, 2, 4));
+    words.extend(ds_enc_w(0x36, 0, 0, 4, 0, 0, 10)); // v10 = lds[(tid ^ 32) * 4]
+    words.push(v_xor_k(4, 16));
+    words.push(v_lshlrev_k(4, 2, 4));
+    words.extend(ds_enc_w(0x36, 0, 0, 4, 0, 0, 11)); // v11 = lds[(tid ^ 16) * 4]
+    words.push(v_xor_k(4, 1));
+    words.push(v_lshlrev_k(4, 2, 4));
+    words.extend(ds_enc_w(0x36, 0, 0, 4, 0, 0, 12)); // v12 = lds[(tid ^ 1) * 4]
+    // Barrier resets read run before second write + two consecutive reads.
+    words.push(0xBF8A_0000); // s_barrier
+    words.push(v_add_vv(13, 10, 11)); // v13 = v10 + v11
+    words.extend(ds_enc_w(0x0d, 0, 0, 2, 13, 0, 0)); // W2: lds[tid * 4] = v13
+    words.push(v_xor_k(4, 32));
+    words.push(v_lshlrev_k(4, 2, 4));
+    words.extend(ds_enc_w(0x36, 0, 0, 4, 0, 0, 14)); // R4: lds[(tid ^ 32) * 4]
+    words.push(v_xor_k(4, 1));
+    words.push(v_lshlrev_k(4, 2, 4));
+    words.extend(ds_enc_w(0x36, 0, 0, 4, 0, 0, 15)); // R5: lds[(tid ^ 1) * 4]
+    words.push(v_add_vv(13, 13, 12));
+    words.push(v_add_vv(13, 13, 14));
+    words.push(v_add_vv(13, 13, 15));
+    words.push(0x4A1A_1A07); // v_add_nc_u32 v13, s7, v13
+    words.extend(buffer_store_uav(13, 2)); // uav[tid * 4] = v10 + v11 + v12 + v14 + v15 + s7
+
+    let mut native = native_of(&words, true, 128);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 2 << 15;
+    }
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let wide = branches_of(&p, "s_cbranch_execz");
+    let shader = super::bitcode::census::counting(|| in_the_pair_form(&native, &p, &wide));
+    let census = super::bitcode::census::take(&shader.dxil).expect("census");
+    let atomic_bin_ops = census
+        .calls
+        .iter()
+        .find(|(n, _)| n == "atomicBinOp.i32")
+        .map_or(0, |(_, c)| *c);
+    let barriers = census.counts[super::bitcode::census::KINDS.iter().position(|&k| k == "barrier").unwrap()];
+    // Expect 5 `meet_pair`s (`s_bcnt1` exchange + W, R1, W2, R4; R2/R3/R5 elided), each emitting
+    // 1 `atomicBinOp.i32` and 4 `barrier`s, plus 1 group `s_barrier` (= 21 barriers total vs 33 uncoalesced).
+    assert_eq!(
+        (atomic_bin_ops, barriers),
+        (5, 21),
+        "expected 5 meet_pair calls (R2/R3/R5 elided) + 1 s_barrier, got counts={:?}, calls={:?}",
+        census.counts,
+        census.calls
+    );
+
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone()).expect("DXIL validation");
+    }
+    if let Some(out) = dispatched_words(&shader, &[64], 128) {
+        for tid in 0..128u32 {
+            let v10 = (tid ^ 32) + 1;
+            let v11 = (tid ^ 16) + 1;
+            let v12 = (tid ^ 1) + 1;
+            let v14 = ((tid ^ 32) ^ 32) + 1 + ((tid ^ 32) ^ 16) + 1;
+            let v15 = ((tid ^ 1) ^ 32) + 1 + ((tid ^ 1) ^ 16) + 1;
+            let s7 = if tid < 64 { 64 } else { 0 };
+            let expected = v10 + v11 + v12 + v14 + v15 + s7;
+            assert_eq!(out[tid as usize], expected, "tid={tid}");
+        }
+    }
+}
+
 /// Turns [`lower::lds_isolated_add`] on for this thread until dropped.
 struct OnTill(Option<bool>);
 
@@ -4264,5 +4354,142 @@ impl OnTill {
 impl Drop for OnTill {
     fn drop(&mut self) {
         lower::TEST_LDS_ISOLATED_ADD.set(self.0);
+    }
+}
+
+/// Cross-half `v_readlane_b32` reads of the same lane whose SSA operands already stand share two
+/// group barriers instead of two each (`batch_slots`), while reads of another lane or of values
+/// written later in the block keep their own values and barrier ordering.
+#[test]
+fn batched_lane_reads_share_two_barriers_and_preserve_values() {
+    let v_add_k = |d: u8, k: u8, s: u8| 0x4A00_0000 | (u32::from(d) << 17) | (u32::from(s) << 9) | u32::from(128 + k);
+    let v_mov_s = |d: u8, s: u8| 0x7E00_0200 | (u32::from(d) << 17) | u32::from(s);
+    let v_add_sv = |d: u8, s: u8, v: u8| 0x4A00_0000 | (u32::from(d) << 17) | (u32::from(v) << 9) | u32::from(s);
+    let readlane_k = |sd: u8, vsrc: u8, lane: u8| -> [u32; 2] {
+        [0xD760_0000 | u32::from(sd), (256 + u32::from(vsrc)) | ((128 + u32::from(lane)) << 9)]
+    };
+
+    let mut words = vec![
+        v_add_k(1, 10, 0),    // v1 = tid + 10
+        v_add_k(2, 20, 0),    // v2 = tid + 20
+        v_add_k(3, 30, 0),    // v3 = tid + 30
+        0x3412_0082,          // v9 = tid * 4
+    ];
+    words.extend(readlane_k(4, 1, 0));   // s4 = v1[0] = 10
+    words.extend(readlane_k(2, 2, 33));  // s2 = v2[33] = 53 (different lane: not in lane-0 batch)
+    words.extend(readlane_k(5, 2, 0));   // s5 = v2[0] = 20 (batched with s4)
+    words.push(v_add_k(12, 7, 1));       // v12 = tid + 17 (written after s4: must NOT join batch)
+    words.extend(readlane_k(6, 3, 0));   // s6 = v3[0] = 30 (batched with s4)
+    words.extend(readlane_k(7, 12, 0));  // s7 = v12[0] = 17 (own exchange after v12 write)
+    words.push(v_mov_s(10, 4));          // v10 = s4 = 10
+    words.push(v_add_sv(10, 5, 10));     // v10 += s5 -> 30
+    words.push(v_add_sv(10, 6, 10));     // v10 += s6 -> 60
+    words.push(v_add_sv(10, 7, 10));     // v10 += s7 -> 77
+    words.push(v_add_sv(10, 2, 10));     // v10 += s2 -> 130
+    words.extend(buffer_store_uav(10, 9));
+
+    let native = native_of(&words, true, 64);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let count_with = |batched: bool| -> (HostShader, u32) {
+        let was = lower::TEST_BATCH_LANE_READS.replace(Some(batched));
+        let shader = super::bitcode::census::counting(|| lowered_with_wave(&native, &p, &HashSet::new()).1);
+        lower::TEST_BATCH_LANE_READS.set(was);
+        let census = super::bitcode::census::take(&shader.dxil).expect("census");
+        let barriers = census.counts[super::bitcode::census::KINDS.iter().position(|&k| k == "barrier").unwrap()];
+        (shader, barriers)
+    };
+
+    let (unbatched_shader, unbatched_barriers) = count_with(false);
+    let (batched_shader, batched_barriers) = count_with(true);
+    let by_program_shader = super::with_program("0a5d4f9047b3dce4", || {
+        super::bitcode::census::counting(|| lowered_with_wave(&native, &p, &HashSet::new()).1)
+    });
+    let by_program_barriers = super::bitcode::census::take(&by_program_shader.dxil)
+        .expect("census")
+        .counts[super::bitcode::census::KINDS.iter().position(|&k| k == "barrier").unwrap()];
+    assert_eq!(by_program_barriers, 7, "hash gate 0a5d4f9047b3dce4 must enable batched readlane");
+    assert_eq!(
+        (unbatched_barriers, batched_barriers),
+        (11, 7),
+        "expected 1+5*2=11 barriers unbatched vs 1+3*2=7 batched (s4/s5/s6 sharing 2)"
+    );
+
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut unbatched_shader.dxil.clone()).expect("unbatched DXIL valid");
+        v.validate(&mut batched_shader.dxil.clone()).expect("batched DXIL valid");
+    }
+    for (label, shader) in [("unbatched", &unbatched_shader), ("batched", &batched_shader)] {
+        if let Some(out) = dispatched_words(shader, &[0], 64) {
+            for tid in 0..64usize {
+                assert_eq!(out[tid], 130, "{label} tid={tid}");
+            }
+        }
+    }
+}
+
+/// Range compares against thread ID `v0` (`v_cmpx_gt_u32 exec, 32, v0`, used in
+/// `CS_IrradianceCache_IntegrateIrradianceSH`) prove half-0 exclusivity in `lds_batch`,
+/// collapsing intra-block LDS meetings to a single leading barrier while keeping exact values.
+#[test]
+fn lds_batch_handles_half_wave_range_compares_and_preserves_values() {
+    let v_add_k = |d: u8, k: u8, s: u8| 0x4A00_0000 | (u32::from(d) << 17) | (u32::from(s) << 9) | u32::from(128 + k);
+    let v_add_vv = |d: u8, a: u8, b: u8| 0x4A00_0000 | (u32::from(d) << 17) | (u32::from(b) << 9) | (256 + u32::from(a));
+    let words: Vec<u32> = [
+        vec![
+            0x3402_0082,       // v_lshlrev_b32 v1, 2, v0: tid * 4
+            v_add_k(2, 1, 0),  // v2 = tid + 1
+        ],
+        ds_enc_w(0x0d, 0, 0, 1, 2, 0, 0).to_vec(), // ds_write_b32 v1, v2 (all 64 lanes)
+        vec![
+            v_add_k(4, 32, 0), // v4 = tid + 32
+            0x3408_0882,       // v_lshlrev_b32 v4, 2, v4: (tid + 32) * 4
+            0x7DA8_00A0,       // v_cmpx_gt_u32 exec, 32, v0 (lanes 0..31 only -> half 0)
+        ],
+        ds_enc_w(0x36, 0, 0, 1, 0, 0, 5).to_vec(), // ds_read_b32 v5, v1 (half 0 first: meets)
+        ds_enc_w(0x36, 0, 0, 4, 0, 0, 6).to_vec(), // ds_read_b32 v6, v4 (batched)
+        vec![v_add_vv(5, 5, 6)],
+        ds_enc_w(0x0d, 0, 0, 1, 5, 0, 0).to_vec(), // ds_write_b32 v1, v5 (batched write)
+        ds_enc_w(0x36, 0, 0, 1, 0, 0, 7).to_vec(), // ds_read_b32 v7, v1 (batched read after write)
+        buffer_store_uav(7, 1).to_vec(),
+    ]
+    .concat();
+
+    let mut native = native_of(&words, true, 64);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
+    }
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let count_with = |on: bool| -> (HostShader, u32) {
+        let was = super::lower::lds_batch::TEST_ON.replace(Some(on));
+        let shader = super::bitcode::census::counting(|| lowered_with_wave(&native, &p, &HashSet::new()).1);
+        super::lower::lds_batch::TEST_ON.set(was);
+        let census = super::bitcode::census::take(&shader.dxil).expect("census");
+        let barriers = census.counts[super::bitcode::census::KINDS.iter().position(|&k| k == "barrier").unwrap()];
+        (shader, barriers)
+    };
+
+    let (unbatched_shader, unbatched_barriers) = count_with(false);
+    let (batched_shader, batched_barriers) = count_with(true);
+    assert!(
+        batched_barriers < unbatched_barriers,
+        "expected range-compare lds_batch to cut barriers ({unbatched_barriers} -> {batched_barriers})"
+    );
+    assert_eq!(
+        (unbatched_barriers, batched_barriers),
+        (4, 2),
+        "expected 4 unbatched vs 2 batched barriers (half-0 run collapses 3->1)"
+    );
+
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut unbatched_shader.dxil.clone()).expect("unbatched DXIL valid");
+        v.validate(&mut batched_shader.dxil.clone()).expect("batched DXIL valid");
+    }
+    for (label, shader) in [("unbatched", &unbatched_shader), ("batched", &batched_shader)] {
+        if let Some(out) = dispatched_words(shader, &[0], 64) {
+            for tid in 0..32u32 {
+                let expected = (tid + 1) + (tid + 33);
+                assert_eq!(out[tid as usize], expected, "{label} tid={tid}");
+            }
+        }
     }
 }

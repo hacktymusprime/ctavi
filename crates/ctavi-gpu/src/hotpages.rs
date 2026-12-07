@@ -160,18 +160,35 @@ pub(crate) fn room_tiles(hot: u64, spare: u64, memory: Option<[u64; 4]>, no_room
         Some(_) if no_room => hot.saturating_sub(shed),
         Some([budget, used, ..]) => {
             let line = budget.saturating_sub(headroom);
-            if used > line { hot.saturating_sub((used - line).div_ceil(TILE)) } else { hot + spare + (line - used) / TILE }
+            if used > line {
+                // Transient DXGI `used` spikes above `budget - headroom` while still under
+                // `budget` shed at most `shed` tiles per sweep instead of dumping the whole
+                // hot cache in one step and thrashing PCIe reads.
+                let over = (used - line).div_ceil(TILE);
+                hot.saturating_sub(if used < budget { over.min(shed) } else { over })
+            } else {
+                hot + spare + (line - used) / TILE
+            }
         }
     };
     room.min(cap)
 }
 
-/// Whether the texture queue says it has no room (`crate::resource::room_terms`, as its line in
-/// the log weighs it).
+/// Whether the texture queue actually lacks VRAM room and hot pages must shed:
+/// compares real VRAM occupancy (less free blocks plus card copies of title buffers)
+/// against `budget - 256 MiB` without adding phantom `targets_room_kept` peak reserve
+/// that can trigger false emergency shedding when ~500 MiB is still free.
+fn textures_wait_terms(terms: [u64; 8], _headroom_bytes: u64) -> bool {
+    let [budget_mb, used_mb, blocks_mb, buffers_mb, _targets_mb, _, _, _] = terms;
+    let emergency_mb = budget_mb.saturating_sub(256);
+    let weighed_mb = used_mb.saturating_sub(blocks_mb) + buffers_mb;
+    weighed_mb >= emergency_mb || used_mb.saturating_add(256) >= budget_mb
+}
+
 fn textures_wait(memory: Option<[u64; 4]>) -> bool {
     match crate::resource::room_terms(memory) {
-        Some([_, used, blocks, buffers, targets, _, effective, _]) => used.saturating_sub(blocks) + buffers + targets >= effective,
-        None => memory.is_some_and(|[budget, used, ..]| !crate::resource::card_copy_fits(budget, used, 0)),
+        Some(terms) => textures_wait_terms(terms, headroom()),
+        None => memory.is_some_and(|[budget, used, ..]| used.saturating_add(256 << 20) >= budget),
     }
 }
 
@@ -371,8 +388,27 @@ mod tests {
         assert_eq!(room_tiles(0, 100, memory(10_800, 10_300), false, cap, headroom, shed), 100);
         // 64 MB over the line: 1,024 tiles fewer than the hot ones now.
         assert_eq!(room_tiles(2000, 0, memory(10_800, 10_364), false, cap, headroom, shed), 976);
+        // Transient 300 MB overshoot above the line while still under budget: capped at `shed` (1,024 tiles).
+        assert_eq!(room_tiles(20_000, 0, memory(10_800, 10_600), false, 2048 * MB, headroom, shed), 18_976);
+        // Actually at/over budget: uncapped contraction.
+        assert_eq!(room_tiles(20_000, 0, memory(10_800, 10_800), false, 2048 * MB, headroom, shed), 12_000);
         // The texture queue waits: the shed step fewer, wherever the line is.
         assert_eq!(room_tiles(2000, 0, memory(10_800, 5_000), true, cap, headroom, shed), 976);
         assert_eq!(room_tiles(500, 0, memory(10_800, 5_000), true, cap, headroom, shed), 0);
+    }
+
+    #[test]
+    fn textures_wait_terms_uses_hotpages_headroom_over_lowered_texture_line() {
+        // 12 GB budget (10,332 MiB), 85% texture line (8,526 MiB after face headroom),
+        // 500 MiB hotpages headroom (9,832 MiB): sitting near budget - 500 MiB
+        // (10,636 - 500 = 10,136 MiB) does not thrash-shed until real occupancy >= budget - 256 MiB
+        // or used approaches budget - 256 MiB, even when phantom `targets_mb` reserve is high.
+        let headroom = 500 * (1 << 20);
+        assert!(!textures_wait_terms([10_332, 9_426, 488, 0, 92, 8_782, 8_526, 2_308], headroom));
+        assert!(!textures_wait_terms([10_498, 9_025, 617, 0, 790, 8_923, 8_667, 2_071], headroom));
+        assert!(!textures_wait_terms([10_636, 10_136, 617, 0, 790, 9_040, 8_784, 2_071], headroom));
+        assert!(!textures_wait_terms([10_586, 10_090, 339, 0, 790, 8_469, 8_213, 2_246], headroom));
+        assert!(textures_wait_terms([10_332, 10_200, 488, 0, 92, 8_782, 8_526, 2_308], headroom));
+        assert!(textures_wait_terms([10_332, 10_150, 0, 0, 0, 8_782, 8_526, 2_308], headroom));
     }
 }

@@ -2204,6 +2204,29 @@ pub(crate) fn make_waiting() {
     }
 }
 
+/// Dirty `(upload, vram_card, [(byte_start, byte_end)])` page spans for
+/// shader-visible view heaps whose `strides` table mirrors into VRAM.
+#[cfg(windows)]
+pub(crate) fn take_strides_dirty() -> Vec<(
+    windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    Vec<(u64, u64)>,
+)> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut out = Vec::new();
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps stay alive while `SHADER_HEAPS` is held.
+        let heap = unsafe { &*(at as *const Heap) };
+        if !heap.samplers()
+            && let Some(Some(host)) = heap.host.get()
+            && let Some(copy) = host.take_strides_dirty()
+        {
+            out.push(copy);
+        }
+    }
+    out
+}
+
 // Slot eviction (`CTAVI_SLOT_EVICT=1`, `crate::resource::slot_evict`): memory stack by
 // skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0), patch 06 and its base.
 

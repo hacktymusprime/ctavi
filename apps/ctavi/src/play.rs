@@ -111,7 +111,18 @@ const SETTINGS: &[(&str, &str)] = &[
     // flights, RTX 5070, 2026-12-02, four runs: 15.8-16.3 fps against 15.7-16.0, commit 2.7-2.9 GB
     // and shared-with-card 1.9-2.3 GB lower, flicker counts no higher, recordings clean. #94
     // (96 GB PC) had 12.2 GB of these buffers in shared memory.
-    ("CTAVI_PAGE_BUFFERS", "3"),
+    // Page buffers mode 4: mode 3 plus hot 64 KiB window pages promoted to card VRAM.
+    ("CTAVI_PAGE_BUFFERS", "4"),
+    // Keep coarse whole-VRAM boot windows capped at 192 MiB so fine-grained 64 KiB hot pages get the VRAM.
+    ("CTAVI_CARD_WINDOWS_MB", "192"),
+    // Allow hot 64 KiB window pages up to 1280 MiB when VRAM headroom permits (bounded by budget - headroom).
+    ("CTAVI_HOT_PAGES_MB", "1280"),
+    // Retire unused whole-VRAM startup windows after 10 s so hot pages can use the room.
+    ("CTAVI_CARD_WINDOWS_IDLE_MS", "10000"),
+    // Keep list scratch (t252 table_lists, indirect args) in ReBAR GPU_UPLOAD on 12 GB+ NVIDIA cards.
+    ("CTAVI_SCRATCH_CARD", "1"),
+    // Recycle placed constants' 64 KiB card buffers once overwritten in descriptor slots instead of re-allocating.
+    ("CTAVI_PLACED_REUSE", "1"),
     // Write-watch askings of one submission joined over the gap their measured cost gives, not a
     // fixed 512 KiB (only how ranges are grouped, not what is asked). City flights, RTX 5070,
     // 2026-12-02, three each: 15.89/16.45/15.80 fps against 15.56/16.04/15.77, the submitting
@@ -122,11 +133,10 @@ const SETTINGS: &[(&str, &str)] = &[
     // ("CTAVI_PACK_SMALL", "1"),
     // The card copies, the heaps' wait and the sending go to a second thread (mode 2 keeps the
     // submissions on the line's thread in the cases that could send one wrong frame): 5.5-7.5 ms
-    // a frame off the busiest thread, 15.3-16.6 fps against 15.0 on the full route.
-    // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
-    // ("CTAVI_SUBMIT_SPLIT", "2"),
-    // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
-    // ("CTAVI_OFF_LINE", "1"),
+    // a frame off the busiest thread, 15.3-16.6 fps against 15.0 on the full route; RTX 4070 Ti
+    // City tests (runs 145826, 151339, 153104): prep 19.1 -> 15.5-17.0 ms, 0 errors.
+    ("CTAVI_SUBMIT_SPLIT", "2"),
+    ("CTAVI_OFF_LINE", "1"),
     ("CTAVI_MAP_THREADS", "1"),
     // A frame's texture passes within 8 ms together; helpers woken at each submission's start
     // (foxhound 0.2.0-pre.4, from its PR #13; its launcher sets 8 and 1)
@@ -160,21 +170,31 @@ const SETTINGS: &[(&str, &str)] = &[
     ("CTAVI_POOL_SMALL", "auto"),
     ("CTAVI_TABLED_REREAD", "1"),
     ("CTAVI_QUEUE_HOST_TEXTURES", "0"),
-    ("CTAVI_TEXTURE_ROOM_PERCENT", "86"),
+    ("CTAVI_TEXTURE_ROOM_PERCENT", "70"),
+    ("CTAVI_DUE_INDEX", "1"),
+    ("CTAVI_TEXTURE_SUPERSEDED", "1"),
+    ("CTAVI_POOL_TRIM", "1"),
     // Descriptor heaps' records
     ("CTAVI_HEAP_SYNC_FIRST", "1"),
     ("CTAVI_SYNC_IN_PLACE", "1"),
     ("CTAVI_SPANS_QUICK", "1"),
     ("CTAVI_SYNC_FINE", "1"),
     ("CTAVI_HEAP_SYNC_AT_SUBMIT", "1"),
+    // Skip clean no-op buffer refreshes before queuing them into submission batches.
+    ("CTAVI_REFRESH_ADD_SIFT", "1"),
+    // Range-scoped memory remap lock (Darner #341): texture refreshes wait only for overlapping remaps.
+    ("CTAVI_RANGE_LOCK", "1"),
     // Light without the title's ray tracing
     ("CTAVI_AMBIENT", "0.8"),
     ("CTAVI_AMBIENT_AIR", "1"),
     // (CTAVI_AMBIENT_SPECULAR off: its stand-in reflections took garbage colours, whole
     // vehicles green or purple, 2026-11-28; F1 REFLECTION ESTIMATE turns it on)
     // Rays miss every node while the structure builder is off (no garbage
-    // light from unbuilt structures: purple/magenta plants)
+    // light from unbuilt structures: purple/magenta plants), and BVH-only passes are skipped
     ("CTAVI_BVH_MISS", "1"),
+    ("CTAVI_RT_SKIP_DEAD", "1"),
+    // Clear the skipped opaque CS_RayMiss target instead of keeping stale frame bytes.
+    ("CTAVI_RAYMISS_CLEAR", "1"),
     // NaN and infinity in written colours become 0 (no black blobs spread
     // by blur and the temporal upscaler)
     ("CTAVI_NAN_SCRUB", "1"),
@@ -264,6 +284,19 @@ const SETTINGS: &[(&str, &str)] = &[
     // report: largest free run 6,143 MB, then 1,863 MB). The window held whole for the load sends
     // those reservations elsewhere. Flights 2026-12-02: 4 runs, no "no room at first", picture clean.
     ("CTAVI_DLSS_WINDOW_HOLD", "1"),
+    // Move host fence/pool sweeping onto its own worker thread (verified clean over 333s in
+    // 8840.log: submitting-thread sweep time 0.00-0.10 ms, >50 ms spikes 1.63/s -> 0.86/s).
+    ("CTAVI_SWEEP_OFF_THREAD", "1"),
+    // Batch consecutive single-half LDS accesses in Wave32 translation.
+    ("CTAVI_LDS_BATCH", "1"),
+    // Shader translation speedups (keys shader cache): drop Inf/NaN*0 sign guards (-2.9 ms on RTX 2080 Ti),
+    // fold exact legacy multiply forms (x*x, |k|>1), and drop dead masked-write guard selects.
+    ("CTAVI_RDNA_FLOAT", "2"),
+    ("CTAVI_LEGACY_MUL_FORMS", "1"),
+    ("CTAVI_GUARD_LIVENESS", "1"),
+    // Single-source GetWriteWatch collector thread + unlocked copy settle for higher submission throughput.
+    ("CTAVI_SUBMIT_PIPE", "1"),
+    ("CTAVI_SETTLE_UNLOCKED", "1"),
 ];
 
 /// Settings a start keeps from its surroundings; every other
@@ -1456,9 +1489,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             set("CTAVI_FRAMEGEN", "1");
             set("CTAVI_FRAMEGEN_X", &x.to_string());
             // Frame generation takes 1.5 to 2 GB of the card's memory, which the layer
-            // otherwise fills with textures: on from the start it is left a fifth of the
-            // budget; ready but off, a little less is held back.
-            set("CTAVI_TEXTURE_ROOM_PERCENT", if framegen { "80" } else { "86" });
+            // otherwise fills with textures: keep at least 25% of the budget free by default.
             set("CTAVI_FRAMEGEN_ROOM_RESERVE", "1");
             // On from the start: the textures placed while the world loads stop earlier
             // still, for what comes onto the card after them (`pool::park_card_target`).
@@ -1469,6 +1500,9 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             if framegen {
                 set("CTAVI_TEX_PARK_LESS_MB", "2300");
                 set("CTAVI_TEX_PARK_LESS_SETTLE", "1");
+            }
+            if s.get("CTAVI_TEXTURE_ROOM_PERCENT").and_then(|v| v.parse::<u32>().ok()).is_none_or(|p| p > 75) {
+                s.insert("CTAVI_TEXTURE_ROOM_PERCENT".to_owned(), "75".to_owned());
             }
         }
     }
@@ -1481,7 +1515,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     // (0x80000003 at +0x2219650, or exit code 3; #331, #459: --no-framegen-ready avoided it).
     let wants_fg = framegen || o.framegen_ready && !o.no_framegen_ready;
     if (pc_fsr || dlss_on && dlss != "dlaa" && fg_type != "dlss") && wants_fg {
-        set("CTAVI_FSR_FRAMEGEN", if pc_fsr { "4" } else { "1" });
+        s.insert("CTAVI_FSR_FRAMEGEN".to_owned(), if pc_fsr { "4" } else { "1" }.to_owned());
         if matches!(fg_type, "fsr" | "fsr4") {
             s.remove("CTAVI_FRAMEGEN");
         }
@@ -1489,7 +1523,9 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         let x = *framegen_x.get_or_insert(if framegen { times } else { 0 });
         set("CTAVI_FRAMEGEN_X", &x.to_string());
         if !s.contains_key("CTAVI_FRAMEGEN_ROOM_RESERVE") {
-            s.insert("CTAVI_TEXTURE_ROOM_PERCENT".to_owned(), if framegen { "80" } else { "86" }.to_owned());
+            if s.get("CTAVI_TEXTURE_ROOM_PERCENT").and_then(|v| v.parse::<u32>().ok()).is_none_or(|p| p > 75) {
+                s.insert("CTAVI_TEXTURE_ROOM_PERCENT".to_owned(), "75".to_owned());
+            }
             s.insert("CTAVI_FRAMEGEN_ROOM_RESERVE".to_owned(), "1".to_owned());
         }
     }
@@ -3680,17 +3716,17 @@ mod tests {
         assert_eq!(get("CTAVI_NATIVE_1440P"), Some("1"));
         assert_eq!((get("CTAVI_DLSS"), get("CTAVI_DLSS_MODE")), (Some("1"), Some("quality")));
         assert_eq!(get("CTAVI_STREAMLINE_DIR"), Some(r"C:\nvidia"));
-        // frame generation off and not made ready: no swap chain of Streamline's, baseline 86% texture room
+        // frame generation off and not made ready: no swap chain of Streamline's, baseline 70% texture room
         assert!(!s.contains_key("CTAVI_FRAMEGEN") && !s.contains_key("CTAVI_FRAMEGEN_X"));
         assert!(!s.contains_key("CTAVI_FSR_FRAMEGEN") && !s.contains_key("CTAVI_FRAMEGEN_ROOM_RESERVE"));
-        assert_eq!(get("CTAVI_TEXTURE_ROOM_PERCENT"), Some("86"));
+        assert_eq!(get("CTAVI_TEXTURE_ROOM_PERCENT"), Some("70"));
         // ready, off, with a little memory held back for it, when asked
         let mut o = options();
         o.framegen_ready = true;
         let (s, _) = settings(&o, &[], Some(dir));
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!((get("CTAVI_FRAMEGEN"), get("CTAVI_FRAMEGEN_X")), (Some("1"), Some("0")));
-        assert_eq!(get("CTAVI_TEXTURE_ROOM_PERCENT"), Some("86"));
+        assert_eq!(get("CTAVI_TEXTURE_ROOM_PERCENT"), Some("70"));
         assert_eq!(get("CTAVI_FRAMEGEN_ROOM_RESERVE"), Some("1"));
         assert_eq!(get("CTAVI_FRAME_INTERVAL_US"), Some("1000"));
         assert_eq!((get("CTAVI_MENU_DLSS"), get("CTAVI_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
@@ -3825,7 +3861,7 @@ CTAVI_MENU_ULTRA=1
         // nor FSR 3 frame generation, off and not made ready
         assert!(!s.contains_key("CTAVI_FSR_FRAMEGEN") && !s.contains_key("CTAVI_FRAMEGEN_X"));
         assert!(!s.contains_key("CTAVI_FRAMEGEN_ROOM_RESERVE"));
-        assert_eq!(get("CTAVI_TEXTURE_ROOM_PERCENT"), Some("86"));
+        assert_eq!(get("CTAVI_TEXTURE_ROOM_PERCENT"), Some("70"));
         assert_eq!(get("CTAVI_MENU_FG_TYPE"), Some("auto"));
         // nor when asked: made ready without DLSS, the title's own FidelityFX check stopped the
         // game (#331, #459)
@@ -4025,7 +4061,7 @@ CTAVI_TEX_PARK_LESS_SETTLE=0
         // the Series S profile has no picture size of its own
         assert_eq!(get("CTAVI_NATIVE_1440P"), None);
         assert_eq!((get("CTAVI_DLSS_MODE"), get("CTAVI_FRAMEGEN_X")), (Some("performance"), Some("6")));
-        assert_eq!(get("CTAVI_TEXTURE_ROOM_PERCENT"), Some("80"));
+        assert_eq!(get("CTAVI_TEXTURE_ROOM_PERCENT"), Some("70"));
         assert_eq!(get("CTAVI_TEX_PARK_LESS_SETTLE"), Some("1"));
         assert_eq!(get("CTAVI_FRAME_INTERVAL_US"), Some("16667"));
         // a switch with a value is set, an empty one unset; the menu's own choices are not switches
@@ -4378,7 +4414,7 @@ CTAVI_MENU_S_RES=360
         let (mut s, _) = settings(&options(), &[], Some(Path::new("x")));
         assert!(auto_switches(&mut s, &[], &options()).is_empty());
         assert!(!s.contains_key("CTAVI_PIPELINE_WORKERS"));
-        assert_eq!(s.get("CTAVI_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("86"));
+        assert_eq!(s.get("CTAVI_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("70"));
         // --set 0 beats a file's 1.
         let mut o = options();
         o.more = vec![format!("{AUTO_SWITCHES}=0")];

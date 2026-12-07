@@ -140,6 +140,7 @@ enum Stop {
     Fail(ShaderError),
 }
 
+#[cfg(test)]
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_counted(parts, counted_in_threads(parts))
 }
@@ -179,36 +180,51 @@ fn counted_in_threads(parts: &Parts) -> bool {
 
 /// [`lower`]; `counted`: enforce `shader.rs` `USER_DISPATCH_THREADS_X` for lanes
 /// past the thread count (early return when safe, else `partial_active`).
+#[cfg(test)]
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
-    lower_with_particles(parts, counted, None)
+    lower_with_particles(parts, counted, None, [0; 16])
+}
+
+/// Container digest of `CS_IrradianceCache_IntegrateIrradianceSH` (`#0a5d4f9047b3dce4`).
+const INTEGRATE_IRRADIANCE_SH_DIGEST: [u8; 16] =
+    [0xeb, 0x1c, 0x06, 0x2c, 0xf6, 0xb4, 0x91, 0xb7, 0xf4, 0xaf, 0xa6, 0x5b, 0xd8, 0x1f, 0x0e, 0x48];
+
+/// Whether cross-half `v_readlane_b32` reads in a block every lane runs batch their two group barriers.
+fn batch_lane_reads_on(digest: [u8; 16]) -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_BATCH_LANE_READS.get() {
+        return on;
+    }
+    digest == INTEGRATE_IRRADIANCE_SH_DIGEST || analysis::is_program("0a5d4f9047b3dce4")
 }
 
 pub(super) fn lower_container(parts: &Parts, digest: [u8; 16]) -> Result<Lowered, ShaderError> {
     // The two identically named materials have different output behaviour (#695).
     const DUST: [u8; 16] = [0x5a, 0xff, 0x83, 0x7f, 0x99, 0xef, 0xce, 0x46, 0xe9, 0xb8, 0xbd, 0x74, 0xd1, 0x18, 0x3b, 0xbe];
     if digest == DUST && parts.native.stage == HwStage::Ps && let Some(knee) = super::particle_knee() {
-        return lower_with_particles(parts, counted_in_threads(parts), Some(knee));
+        return lower_with_particles(parts, counted_in_threads(parts), Some(knee), digest);
     }
-    lower(parts)
+    lower_with_particles(parts, counted_in_threads(parts), None, digest)
 }
 
-fn lower_with_particles(parts: &Parts, counted: bool, knee: Option<f32>) -> Result<Lowered, ShaderError> {
+fn lower_with_particles(parts: &Parts, counted: bool, knee: Option<f32>, digest: [u8; 16]) -> Result<Lowered, ShaderError> {
     let plan = rayquery::analyze(parts);
+    let batch_lane_reads = batch_lane_reads_on(digest);
     if !plan.is_active() {
-        let mut l = lower_with(parts, counted, knee, rayquery::Plan::default())?;
+        let mut l = lower_with(parts, counted, knee, rayquery::Plan::default(), batch_lane_reads)?;
         l.ray_queries = plan.counts();
         return Ok(l);
     }
     let counts = plan.counts();
     // A program the lifted form does not lower is lowered as it was: the
     // software traversal (`intersect.rs`), every query of it.
-    match lower_with(parts, counted, knee, plan) {
+    match lower_with(parts, counted, knee, plan, batch_lane_reads) {
         Ok(mut l) => {
             l.ray_queries = counts;
             Ok(l)
         }
         Err(e) => {
-            let mut l = lower_with(parts, counted, knee, rayquery::Plan::default())?;
+            let mut l = lower_with(parts, counted, knee, rayquery::Plan::default(), batch_lane_reads)?;
             l.ray_queries = super::RayQueries {
                 found: counts.found,
                 why: Some(rayquery::lowering_refused(&e)),
@@ -219,13 +235,19 @@ fn lower_with_particles(parts: &Parts, counted: bool, knee: Option<f32>) -> Resu
     }
 }
 
-fn lower_with(parts: &Parts, counted: bool, knee: Option<f32>, plan: rayquery::Plan) -> Result<Lowered, ShaderError> {
+fn lower_with(
+    parts: &Parts,
+    counted: bool,
+    knee: Option<f32>,
+    plan: rayquery::Plan,
+    batch_lane_reads: bool,
+) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     let lift = plan.is_active();
     let mut plan = Some(plan);
     loop {
         let rq = plan.take().unwrap_or_default();
-        let mut lower = Lower::new_with(parts, &bad, rq);
+        let mut lower = Lower::new_with(parts, &bad, rq, batch_lane_reads);
         lower.particle_knee = knee;
         match lower.run(counted) {
             Ok(l) => return Ok(l),
@@ -594,6 +616,10 @@ struct Lower<'a> {
     exchange: Option<(u32, bool, Vec<bool>)>,
     /// Extra group-shared dwords used by static half-wave exchange sites.
     private_exchange_dwords: u32,
+    /// LDS dwords for batched cross-half `v_readlane_b32` reads in a block
+    /// (`(first, per_wave)`), and already-fetched reads keyed by `(ir_block, offset)`.
+    batch_slots: Option<(u32, u32)>,
+    lane_batch: HashMap<(usize, usize), V>,
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
     /// of its own ([`with_local_waves`]).
     local: bool,
@@ -1007,6 +1033,8 @@ thread_local! {
     pub(super) static TEST_FILTER_3D: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// A test's choice for [`uav_order_on`], for its thread only (negative control).
     pub(super) static TEST_UAV_ORDER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`batch_lane_reads_on`], for its thread only.
+    pub(super) static TEST_BATCH_LANE_READS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 fn uav_order_on() -> bool {
@@ -1495,13 +1523,13 @@ pub(super) fn may_return_at_loop_limit(p: &Program, st: &Structured) -> bool {
 impl<'a> Lower<'a> {
     #[cfg(test)]
     fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
-        Self::new_with(x, bad, rayquery::Plan::default())
+        Self::new_with(x, bad, rayquery::Plan::default(), batch_lane_reads_on([0; 16]))
     }
 
     /// With `rq` the ray queries lifted to `RayQuery` ([`rayquery::analyze`]):
     /// the analyses below leave out what the lifted loops were (their LDS
     /// stack, their lane reads), which the program no longer runs.
-    fn new_with(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, rq: rayquery::Plan) -> Self {
+    fn new_with(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, rq: rayquery::Plan, batch_lane_reads: bool) -> Self {
         let p = x.p;
         let mut phi_at = HashMap::new();
         for (b, block) in p.blocks.iter().enumerate() {
@@ -1551,6 +1579,8 @@ impl<'a> Lower<'a> {
         let mut lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)> = None;
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
+        // LDS slots for batched cross-half `v_readlane_b32` reads (`(first, per_wave)`)
+        let mut batch_slots: Option<(u32, u32)> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         // console lanes in a group of several host waves: the LDS dword of `wave_base`'s counter
@@ -1678,6 +1708,19 @@ impl<'a> Lower<'a> {
                                 // numbers go through two exchange dwords past the program's LDS
                                 exchange = Some((s.lds_dwords, group <= 32, all));
                                 s.lds_dwords += 2 * group.div_ceil(64);
+                                if batch_lane_reads && group > 32 {
+                                    let most = p
+                                        .blocks
+                                        .iter()
+                                        .map(|blk| blk.insts.iter().filter(|i| i.name() == "v_readlane_b32").count())
+                                        .max()
+                                        .unwrap_or(0) as u32;
+                                    let waves = group.div_ceil(64);
+                                    if most > 1 && s.lds_dwords.saturating_add(most * waves) <= HOST_LDS_DWORDS {
+                                        batch_slots = Some((s.lds_dwords, most));
+                                        s.lds_dwords += most * waves;
+                                    }
+                                }
                             }
                         }
                         // `CTAVI_WAVE_WHY=1`: why a program keeps 64-lane waves (one line per reason)
@@ -2013,6 +2056,8 @@ impl<'a> Lower<'a> {
             },
             exchange,
             private_exchange_dwords: 0,
+            batch_slots,
+            lane_batch: HashMap::new(),
             clane: None,
             every_lane: if FOLDED.get() { all_lane_blocks(x.st) } else { None },
             pair: None,
@@ -5101,6 +5146,8 @@ impl<'a> Lower<'a> {
     /// whether the other half was not met because it had left the program: what it wrote
     /// for this meeting is old ([`Self::zero_if_absent`]).
     fn meet(&mut self) -> Option<V> {
+        self.lds_run = None;
+        self.lds_batch = None;
         if self.pairs.is_none() {
             let c = self.cur;
             self.group_sync(c);
@@ -6389,6 +6436,91 @@ impl<'a> Lower<'a> {
         )
     }
 
+    /// Batched cross-half `v_readlane_b32` (`x` of console `lane`) in a block every lane runs:
+    /// following reads of the same lane whose SSA operands already stand share two barriers,
+    /// using one LDS dword each.
+    fn lane_reads(&mut self, inst: &Inst, x: V, lane: V) -> V {
+        let b = self.cur_ir;
+        if let Some(&r) = self.lane_batch.get(&(b, inst.machine.offset)) {
+            return r;
+        }
+        let (first, per) = self.batch_slots.expect("checked by caller");
+        let insts = &self.x.p.blocks[b].insts;
+        let at = insts.iter().position(|q| std::ptr::eq(q, inst)).unwrap_or(insts.len());
+        let mut batch: Vec<(usize, V)> = vec![(inst.machine.offset, x)];
+        let src0 = self.src0.take();
+        for (j, q) in insts.iter().enumerate().skip(at + 1) {
+            if batch.len() as u32 == per {
+                break;
+            }
+            let in_section = self.sections.get(&b).is_some_and(|m| m.iter().any(|(&s, sec)| j >= s && j <= sec.end));
+            if q.name() != "v_readlane_b32" || in_section {
+                continue;
+            }
+            if let (Ok(xq), Ok(lq)) = (self.src(q, 0), self.src(q, 1))
+                && lq == lane
+            {
+                batch.push((q.machine.offset, xq));
+            }
+        }
+        self.src0 = src0;
+        let e = self.s.entry;
+        let thread = self.console_thread();
+        let six = self.s.m.i32(6);
+        let wave = self.s.m.bin(e, Bin::LShr, thread, six);
+        let n = self.s.m.i32(per);
+        let skip = self.s.m.bin(e, Bin::Mul, wave, n);
+        let k0 = self.s.m.i32(first);
+        let base = self.s.m.bin(e, Bin::Add, k0, skip);
+        let cl = self.console_lane();
+        let is = self.s.m.cmp(self.cur, pred::EQ, cl, lane);
+        let lds = self.s.lds();
+        let guarded = self.begin_guarded(Some(is));
+        for (k, &(_, v)) in batch.iter().enumerate() {
+            let kk = self.s.m.i32(k as u32);
+            let index = self.s.m.bin(self.cur, Bin::Add, base, kk);
+            let ptr = self.s.m.element(self.cur, lds, index);
+            self.s.m.store(self.cur, ptr, v);
+        }
+        self.end_guarded(guarded, &[]);
+        let (c, absent) = if self.half_meet {
+            (self.order_waves(self.cur, self.reached_by_group()), None)
+        } else {
+            let absent = self.meet();
+            (self.cur, absent)
+        };
+        let owner = if absent.is_some() {
+            let k5 = self.s.m.i32(5);
+            let half = self.s.m.bin(c, Bin::LShr, lane, k5);
+            let k1 = self.s.m.i32(1);
+            Some(self.s.m.bin(c, Bin::And, half, k1))
+        } else {
+            None
+        };
+        let mut mine = x;
+        for (k, &(offset, _)) in batch.iter().enumerate() {
+            let kk = self.s.m.i32(k as u32);
+            let index = self.s.m.bin(c, Bin::Add, base, kk);
+            let ptr = self.s.m.element(c, lds, index);
+            let r = self.s.m.load(c, ptr);
+            let r = if let Some(own) = owner {
+                self.zero_if_absent(absent, own, r)
+            } else {
+                r
+            };
+            self.lane_batch.insert((b, offset), r);
+            if k == 0 {
+                mine = r;
+            }
+        }
+        if self.half_meet {
+            let _c = self.order_waves(c, self.reached_by_group());
+        } else {
+            self.meet();
+        }
+        mine
+    }
+
     /// The float value of a register value.
     /// The value an image store at `inst` writes to all four channels from
     /// VGPRs `reg..reg + 4`, if it is one word assembled from bit fields
@@ -7161,6 +7293,7 @@ impl<'a> Lower<'a> {
             && matches!(inst.fields, Fields::Buffer { lds: true, .. } | Fields::Flat { lds: true, .. } | Fields::Ds { .. })
         {
             self.lds_batch = None;
+            self.lds_run = None;
         }
         if self.split_lds
             && lds_access
@@ -7168,10 +7301,12 @@ impl<'a> Lower<'a> {
         {
             if self.lds_looped.contains(&(b, i)) {
                 // (in a loop the host waves take each on its own: a fence, no wait)
+                self.lds_run = None;
                 let (fence, void) = (self.s.m.i32(8), self.s.t.void);
                 self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
             } else if FOLDED.get() && EXACT_LDS.get() && self.lds_meet.as_ref().is_some_and(|(all, _)| !all[b]) {
                 // (`with_exact_lds`: where not every lane runs, a fence; no wait)
+                self.lds_run = None;
                 let (fence, void) = (self.s.m.i32(8), self.s.t.void);
                 self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
             } else if self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]) {
@@ -7195,6 +7330,18 @@ impl<'a> Lower<'a> {
                     self.lds_run = Some(write);
                 } else if batched {
                     // (the run's first access met: the other half has made no LDS access since)
+                    if !name.starts_with("ds_read") {
+                        self.lds_run = Some(true);
+                    }
+                    met = true;
+                } else if self.pairs.is_some() {
+                    // Consecutive `ds_read*` in the same block already synchronized against all
+                    // preceding LDS writes at the first read; neither half writes LDS between them.
+                    let write = !name.starts_with("ds_read");
+                    if write || self.lds_run != Some(false) {
+                        self.meet();
+                    }
+                    self.lds_run = Some(write);
                     met = true;
                 } else {
                     // the two host waves of a console wave meet before each LDS access: what the
@@ -7240,6 +7387,8 @@ impl<'a> Lower<'a> {
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
                 self.flush_block_marks();
+                self.lds_run = None;
+                self.lds_batch = None;
                 // Thread-group sync with a shared-memory fence, and a UAV
                 // fence when the program writes UAVs (the waits before an
                 // s_barrier make those writes visible on the console).
@@ -10858,6 +11007,10 @@ impl<'a> Lower<'a> {
                     if !self.all_lanes(self.cur_ir) {
                         need(self.cur_ir);
                         return Err("a lane read where not every lane runs");
+                    }
+                    if self.pairs.is_none() && self.batch_slots.is_some() {
+                        let r = self.lane_reads(inst, a, lane);
+                        return int(self, r);
                     }
                     let cl = self.console_lane();
                     let is = self.s.m.cmp(self.cur, pred::EQ, cl, lane);

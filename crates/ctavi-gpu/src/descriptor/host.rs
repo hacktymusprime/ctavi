@@ -42,9 +42,93 @@ fn strides_wb_of(set: Option<&str>, scratch_wb: impl FnOnce() -> bool) -> bool {
     set == Some("1") && scratch_wb()
 }
 
+/// Page granularity for mirroring dirty `strides` / view-address metadata
+/// pages from CPU upload memory into a local-VRAM (`D3D12_HEAP_TYPE_DEFAULT`)
+/// buffer before title lists run.
+const STRIDES_PAGE: usize = 4096;
+
+/// Mirror the `strides` (`t255` / `t252` / `t250`) descriptor metadata table
+/// into local VRAM so shaders avoid PCIe reads on every dynamic buffer lookup
+/// (`CTAVI_STRIDES_VRAM=0` to disable, on by default).
+fn strides_vram() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| strides_vram_of(std::env::var("CTAVI_STRIDES_VRAM").ok().as_deref()))
+}
+
+fn strides_vram_of(set: Option<&str>) -> bool {
+    set != Some("0")
+}
+
+/// Lock-free 4 KiB dirty-page bitmap for `strides` CPU-to-VRAM synchronization.
+struct DirtyPages {
+    words: Box<[AtomicU64]>,
+    pages: usize,
+    bytes: usize,
+}
+
+impl DirtyPages {
+    fn new(bytes: usize, all_dirty: bool) -> Self {
+        let pages = bytes.div_ceil(STRIDES_PAGE);
+        let word_count = pages.div_ceil(64);
+        let mut words = Vec::with_capacity(word_count);
+        for w in 0..word_count {
+            let init = if !all_dirty {
+                0
+            } else if w + 1 == word_count && !pages.is_multiple_of(64) {
+                (1u64 << (pages % 64)) - 1
+            } else {
+                u64::MAX
+            };
+            words.push(AtomicU64::new(init));
+        }
+        Self {
+            words: words.into_boxed_slice(),
+            pages,
+            bytes,
+        }
+    }
+
+    #[inline]
+    fn mark_byte(&self, byte_offset: usize) {
+        if byte_offset >= self.bytes {
+            return;
+        }
+        let page = byte_offset / STRIDES_PAGE;
+        let word = page / 64;
+        let bit = 1u64 << (page % 64);
+        self.words[word].fetch_or(bit, Ordering::Release);
+    }
+
+    fn take_ranges(&self) -> Vec<(u64, u64)> {
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for (w, slot) in self.words.iter().enumerate() {
+            if slot.load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            let mut bits = slot.swap(0, Ordering::Acquire);
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let page = w * 64 + bit;
+                if page >= self.pages {
+                    break;
+                }
+                let start = (page * STRIDES_PAGE) as u64;
+                let end = ((page + 1) * STRIDES_PAGE).min(self.bytes) as u64;
+                if let Some(last) = ranges.last_mut().filter(|r| r.1 == start) {
+                    last.1 = end;
+                } else {
+                    ranges.push((start, end));
+                }
+            }
+        }
+        ranges
+    }
+}
+
 #[cfg(test)]
 mod strides_wb_tests {
-    use super::strides_wb_of;
+    use super::{DirtyPages, STRIDES_PAGE, strides_vram_of, strides_wb_of};
 
     #[test]
     fn the_strides_table_is_in_upload_memory_unless_asked_for() {
@@ -56,6 +140,31 @@ mod strides_wb_tests {
         // Asked for: where the scratch is write-back too.
         assert!(strides_wb_of(Some("1"), || true));
         assert!(!strides_wb_of(Some("1"), || false));
+    }
+
+    #[test]
+    fn strides_vram_defaults_on_and_disables_with_zero() {
+        assert!(strides_vram_of(None));
+        assert!(strides_vram_of(Some("1")));
+        assert!(!strides_vram_of(Some("0")));
+    }
+
+    #[test]
+    fn dirty_pages_coalesce_and_drain() {
+        let bytes = STRIDES_PAGE * 66 + 128;
+        let dirty = DirtyPages::new(bytes, true);
+        assert_eq!(dirty.take_ranges(), vec![(0, bytes as u64)]);
+        assert!(dirty.take_ranges().is_empty());
+
+        dirty.mark_byte(4);
+        dirty.mark_byte(STRIDES_PAGE + 16);
+        dirty.mark_byte(STRIDES_PAGE * 66 + 64);
+        dirty.mark_byte(bytes); // out of bounds: ignored
+        assert_eq!(
+            dirty.take_ranges(),
+            vec![(0, (STRIDES_PAGE * 2) as u64), ((STRIDES_PAGE * 66) as u64, bytes as u64)]
+        );
+        assert!(dirty.take_ranges().is_empty());
     }
 }
 
@@ -277,6 +386,10 @@ pub(crate) struct HostHeap {
     /// `SLOT_STRIDES_COUNT` dwords followed by the guest view addresses,
     /// its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
+    /// Local-VRAM (`D3D12_HEAP_TYPE_DEFAULT`) mirror of [`strides`] read by
+    /// shaders when `CTAVI_STRIDES_VRAM` is enabled, plus its dirty 4 KiB page tracker.
+    strides_card: Option<(ID3D12Resource, u64)>,
+    strides_dirty: Option<DirtyPages>,
     /// Persistent slots already published, for the remainder rewrite census.
     published_strides: Slots,
     strides_wb: bool,
@@ -3616,7 +3729,7 @@ impl HostHeap {
             u64::from(step),
             sampler,
         ));
-        let (strides, strides_wb) = (!sampler)
+        let (strides, strides_card, strides_dirty, strides_wb) = (!sampler)
             .then(|| {
                 // Header, one address per fitted title slot, and a null sentinel.
                 let bytes = VIEW_ADDRESSES_OFFSET + (u64::from(count) + 2) * 8;
@@ -3628,10 +3741,18 @@ impl HostHeap {
                     buffer.GetGPUVirtualAddress()
                 };
                 crate::host::name(&buffer, || "view strides and guest addresses by heap slot".to_owned());
-                Some(((buffer, gpu, data as usize), wb))
+                let (card, dirty) = if strides_vram()
+                    && let Some((card_buf, card_gpu)) = host.vram_buffer(bytes)
+                {
+                    crate::host::name(&card_buf, || "view strides and guest addresses in VRAM".to_owned());
+                    (Some((card_buf, card_gpu)), Some(DirtyPages::new(bytes as usize, true)))
+                } else {
+                    (None, None)
+                };
+                Some(((buffer, gpu, data as usize), card, dirty, wb))
             })
             .flatten()
-            .map_or((None, false), |(s, wb)| (Some(s), wb));
+            .map_or((None, None, None, false), |(s, c, d, wb)| (Some(s), c, d, wb));
         let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
         let h = HostHeap {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -3663,6 +3784,8 @@ impl HostHeap {
             next: Mutex::new(DynamicSlots::new(extra)),
             free: std::sync::atomic::AtomicU32::new(extra),
             strides,
+            strides_card,
+            strides_dirty,
             published_strides: Slots::new(if sampler || !ctavi_shader::emit::view_start_remainder() { 0 } else { count as usize }),
             strides_wb,
             addressed: Slots::new(if sampler { 0 } else { count as usize }),
@@ -3880,12 +4003,21 @@ impl HostHeap {
     /// The GPU address of the table of element strides by title slot (view
     /// heaps).
     pub(crate) fn strides_gpu(&self) -> Option<u64> {
-        self.strides.as_ref().map(|s| s.1)
+        self.strides_card.as_ref().map(|s| s.1).or_else(|| self.strides.as_ref().map(|s| s.1))
     }
 
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
-        self.strides.as_ref().map(|s| &s.0)
+        self.strides_card.as_ref().map(|s| &s.0).or_else(|| self.strides.as_ref().map(|s| &s.0))
+    }
+
+    /// Drains coalesced dirty byte ranges `[start, end)` to copy from the
+    /// upload `strides` buffer into the VRAM mirror before lists execute.
+    pub(super) fn take_strides_dirty(&self) -> Option<(ID3D12Resource, ID3D12Resource, Vec<(u64, u64)>)> {
+        let (upload, _, _) = self.strides.as_ref()?;
+        let (card, _) = self.strides_card.as_ref()?;
+        let ranges = self.strides_dirty.as_ref()?.take_ranges();
+        (!ranges.is_empty()).then(|| (upload.clone(), card.clone(), ranges))
     }
 
     /// Up to `max` title slots whose texture view is due at `frame`, each
@@ -5783,6 +5915,9 @@ impl HostHeap {
                 }
                 entry.write_volatile(word);
             }
+            if let Some(dirty) = &self.strides_dirty {
+                dirty.mark_byte(index as usize * 4);
+            }
         }
     }
 
@@ -5808,6 +5943,9 @@ impl HostHeap {
                 let table = (*data as *mut u8).add(VIEW_ADDRESSES_OFFSET as usize).cast::<u64>();
                 table.add(index as usize + 1).write_volatile(address);
             }
+        }
+        if let Some(dirty) = &self.strides_dirty {
+            dirty.mark_byte(VIEW_ADDRESSES_OFFSET as usize + (index as usize + 1) * 8);
         }
     }
 
@@ -9042,6 +9180,13 @@ impl HostHeap {
     /// [`hurry_most`] times a frame. Without it a slot written after the
     /// frame's pass waited for the next frame's: a frame or more of the old
     /// texture (or the neutral one) for draws that read the new one.
+    /// Whether `CTAVI_KEEP_SHOWN=3` hurry passes or texture residency tracking
+    /// may run on [`HostHeap::hurry_pass`].
+    #[inline]
+    pub(crate) fn hurry_active() -> bool {
+        hurry_on() || crate::resource::tex_residency_on()
+    }
+
     pub(crate) fn hurry_pass(&self, frame: u64) -> Option<std::sync::MutexGuard<'_, ()>> {
         use std::sync::atomic::Ordering::Relaxed;
         if !(hurry_on() || crate::resource::tex_residency_on()) || self.hurry.pending.load(Relaxed) == 0 {
@@ -9331,11 +9476,7 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         _ => return null_view(at),
     };
     let desc = if buffer {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
-            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-            ..Default::default()
-        }
+        null_uav_buffer_desc(view)
     } else {
         null_uav_desc(dimension)
     };
@@ -9348,6 +9489,41 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             at,
         )
     };
+}
+
+/// Whether the null unordered buffer view standing for `view` is raw: it is
+/// unless `view` is typed (a format, no stride, not raw). Raw and structured
+/// views are made raw on the host (`buffer_uav`) and translated shaders read
+/// untyped buffers through raw handles. A view with no description is taken as
+/// raw, as most buffer reads are.
+fn null_uav_buffer_raw(view: &View) -> bool {
+    !matches!(view_elements(view), Some((0, false, format)) if format != 0)
+}
+
+/// The null unordered buffer view standing for `view`, of the kind its own view
+/// would be ([`null_uav_buffer_raw`]): GPU-based validation reports a typed
+/// null under a raw handle ("UAV Dimension Expected: RawBuffer, UAV Dimension
+/// In Descriptor: TypedBuffer").
+fn null_uav_buffer_desc(view: &View) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    if null_uav_buffer_raw(view) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    NumElements: 1,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    ..Default::default()
+                },
+            },
+        }
+    } else {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            ..Default::default()
+        }
+    }
 }
 
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
@@ -10006,6 +10182,37 @@ mod tests {
         null_for(&view, heap.cpu(0));
         // SAFETY: a plain device query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    #[test]
+    fn a_null_unordered_buffer_view_is_raw_where_its_view_is() {
+        let uav = |format, stride, flags| View::Unordered(0, 0, Some([format, 1, 0, 0, 64, stride, 0, 0, flags, 0]));
+        let placed = |format, stride, flags| {
+            let mut d = [0u32; 16];
+            d[..10].copy_from_slice(&[format, 1, 0, 0, 64, stride, 0, 0, flags, 0]);
+            let mut resource = [0u32; 14];
+            resource[0] = 1;
+            View::Placed(true, resource, d)
+        };
+        let is_raw = |d: D3D12_UNORDERED_ACCESS_VIEW_DESC| {
+            assert_eq!(d.ViewDimension, D3D12_UAV_DIMENSION_BUFFER);
+            // SAFETY: a buffer view's union member.
+            let b = unsafe { d.Anonymous.Buffer };
+            let raw = b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+            if raw {
+                assert_eq!(d.Format, DXGI_FORMAT_R32_TYPELESS, "a raw view is R32_TYPELESS");
+                assert!(b.NumElements > 0);
+            } else {
+                assert_ne!(d.Format, DXGI_FORMAT_UNKNOWN, "a typed view has a format");
+            }
+            raw
+        };
+        assert!(is_raw(null_uav_buffer_desc(&uav(39, 0, 1))), "raw (R32_TYPELESS, RAW)");
+        assert!(is_raw(null_uav_buffer_desc(&uav(0, 16, 0))), "structured");
+        assert!(is_raw(null_uav_buffer_desc(&placed(39, 0, 1))), "placed raw");
+        assert!(is_raw(null_uav_buffer_desc(&placed(0, 8, 0))), "placed structured");
+        assert!(!is_raw(null_uav_buffer_desc(&uav(42, 0, 0))), "typed R32_UINT");
+        assert!(!is_raw(null_uav_buffer_desc(&uav(2, 0, 0))), "typed R32G32B32A32_FLOAT");
     }
 
     /// Dynamic slots stay taken until given back, and runs do not wrap.
