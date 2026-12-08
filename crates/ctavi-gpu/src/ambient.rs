@@ -257,19 +257,31 @@ fn hold() -> f32 {
     })
 }
 
+/// Upper cap multiple when ray tracing is off (`CTAVI_AMBIENT_CAP=<multiple>`, default `4.0`).
+fn off_rt_cap() -> f32 {
+    static CAP: OnceLock<f32> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("CTAVI_AMBIENT_CAP")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 1.0)
+            .unwrap_or(4.0)
+    })
+}
+
 fn bounds() -> (f32, f32) {
     match band_now() {
-        Some(band) => bounds_of(Some(band), crate::pipeline::rays_found()),
-        None => bounds_of(None, false),
+        Some(band) => bounds_of(Some(band), crate::pipeline::rays_found(), off_rt_cap()),
+        None => bounds_of(None, false, off_rt_cap()),
     }
 }
 
 /// With rays and a band, the band's; else at least the estimate and at most
-/// four times it.
-fn bounds_of(band: Option<Band>, builder: bool) -> (f32, f32) {
+/// `off_rt_cap` (default 4.0) times it.
+fn bounds_of(band: Option<Band>, builder: bool, off_cap: f32) -> (f32, f32) {
     match band {
         Some(b) if builder => (b.least, b.most),
-        _ => (1.0, 4.0),
+        _ => (1.0, off_cap.max(1.0)),
     }
 }
 
@@ -413,6 +425,24 @@ static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 #endif
 static const float MEAN_SHARE = HOLD > 0.0 ? HOLD : 0.2;
 
+float3 sanitize_rgb(float3 c) {
+    return (isnan(c) || isinf(c)) ? 0.0 : max(c, 0.0);
+}
+
+// Removes magenta/rose-pink/lavender and deep violet probe garbage where green
+// sits well below both red and blue; valid warm sunset/lamp (R > G > B),
+// sky/water (B > G > R), foliage (G > R, B), neutral, and dusk sky tones keep G higher.
+float3 scrub_probe(float3 c, uint chroma) {
+    c = sanitize_rgb(c);
+    if (c.g < 0.85 * min(c.r, c.b) && max(c.r, c.b) > 0.01) return 0.0;
+    if (c.b > 2.5 * c.g && c.b > c.r && c.b > 0.01) return 0.0;
+    if (chroma != 0) {
+        if (c.g > 2.5 * max(c.r, c.b) && c.g > 0.02) return 0.0;
+        if (c.r < 0.35 * min(c.g, c.b) && max(c.g, c.b) > 0.02) return 0.0;
+    }
+    return c;
+}
+
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
     float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
@@ -433,8 +463,8 @@ void keep(uint3 at : SV_DispatchThreadID) {
         uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 10.0) * float2(w, h) / float2(CX, CY));
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
-        // Lamps and glints count, but not for everything.
-        c /= max(1.0, dot(c, LUMA) / 20.0);
+        // Smoothly compress bright outdoor sky/window highlights and glints so they do not flood dark rooms.
+        c /= 1.0 + dot(c, LUMA) / 6.0;
         // Not the stand-in's own light, reflected (`once`).
         uint2 sxy = uint2(x >> 1, y >> 1);
         float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + sxy.y * 5 + sxy.x];
@@ -596,14 +626,12 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
         sum += wgt;
     }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
-    // Radiance from the first moments: three times the direction's share
-    // for an even spread of directions, a little less for a smooth image.
-    float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
-    found = clamp(found, 0.1 * all, 3.0 * all);
-    found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level;
-    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
-    float3 was = reflected[at.xy];
-    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    // Radiance from the first moments, damped to avoid grazing-angle depth-normal grain.
+    float3 found = all + 1.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
+    found = clamp(found, 0.2 * all, 2.5 * all);
+    found = lerp(found, cells[CELLS].rgb, MEAN_SHARE * 0.5) * level;
+    found = scrub_probe(found, chroma_scrub);
+    float3 was = scrub_probe(reflected[at.xy], chroma_scrub);
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
@@ -633,9 +661,8 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
         found = lerp(seen_there, found, 0.2);
     }
     found *= level;
-    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
-    float3 was = reflected[at.xy];
-    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    found = scrub_probe(found, chroma_scrub);
+    float3 was = scrub_probe(reflected[at.xy], chroma_scrub);
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
@@ -713,30 +740,12 @@ void raise(uint3 at : SV_DispatchThreadID) {
         sum += w;
     }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
-    found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
-    found = clamp(found, 0.2 * all, 2.5 * all);
+    // Physical 1st-order SH irradiance lobe (~2/3 directional weight) prevents window-facing pale surfaces from blowing out.
+    found = all + 0.7 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
+    found = clamp(found, 0.35 * all, 1.6 * all);
     found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level * open;
-    found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
-    float3 was = unpack(light[p]);
-    was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
-    // Magenta/violet garbage the probes' memory held (green far under red and
-    // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
-    // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
-    // sheet of paper in the prison cell; not an AMD-only fault.
-    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
-    // And the bluer kind of it (blue over 2.5x green and over red): left as
-    // a faint violet by the line above. The sky's light keeps green above
-    // 0.4x blue, sunsets keep blue low, so neither is touched.
-    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
-    if (chroma_scrub != 0) {
-        // Opt-in chromatic probe-garbage scrub (`CTAVI_AMBIENT_CHROMA_SCRUB=1`):
-        // acid-green (> 2.5x max(r, b)) and electric-cyan (r < 0.35 * min(g, b))
-        // spikes left by unbuilt/stale screen probes on thin foliage edges.
-        // Daylight, blue sky, coastal/deep water tones, warm sunset/lamp light,
-        // and natural foliage bounce stay within these channel ratios.
-        if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
-        if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
-    }
+    found = sanitize_rgb(found);
+    float3 was = scrub_probe(unpack(light[p]), chroma_scrub);
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
@@ -1279,26 +1288,32 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             l.Dispatch(x, y, z);
             uav_barrier(l);
         };
+        let run_internal = |pso: &ID3D12PipelineState, x, y, z, res: &ID3D12Resource| {
+            l.SetPipelineState(pso);
+            l.Dispatch(x, y, z);
+            let b = crate::host::uav_barrier(res);
+            l.ResourceBarrier(&[b]);
+        };
         match role {
             Role::Radiance => {
-                run(&pass.keep, 8, 9, 1);
-                run(&pass.mean, 1, 1, 1);
+                run_internal(&pass.keep, 8, 9, 1, &pass.cells);
+                run_internal(&pass.mean, 1, 1, 1, &pass.cells);
             }
             Role::Air | Role::Alpha => {
                 run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2))
             }
             Role::Resolve => {
                 if constant == 0.0 {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    run_internal(&pass.place, 8, 9, 1, &pass.cells);
+                    run_internal(&pass.gather, 20, 45, 1, &pass.points);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
-                run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
+                run_internal(&pass.place, 8, 9, 1, &pass.cells);
+                run_internal(&pass.gather, 20, 45, 1, &pass.points);
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }
@@ -1535,11 +1550,12 @@ mod tests {
         assert_eq!(parse_band("x,1"), None);
         assert_eq!(parse_band("-1,1"), None);
         let band = parse_band("0.7,1.5");
-        // With rays, the band's; without (or no band), the old bounds.
-        assert_eq!(bounds_of(band, true), (0.7, 1.5));
-        assert_eq!(bounds_of(band, false), (1.0, 4.0));
-        assert_eq!(bounds_of(None, true), (1.0, 4.0));
-        assert_eq!(bounds_of(None, false), (1.0, 4.0));
+        // With rays, the band's; without (or no band), `off_cap`.
+        assert_eq!(bounds_of(band, true, 4.0), (0.7, 1.5));
+        assert_eq!(bounds_of(band, false, 4.0), (1.0, 4.0));
+        assert_eq!(bounds_of(None, true, 4.0), (1.0, 4.0));
+        assert_eq!(bounds_of(None, false, 4.0), (1.0, 4.0));
+        assert_eq!(bounds_of(None, false, 2.0), (1.0, 2.0));
     }
 
     /// Without rays every role as before; with them only the diffuse
@@ -1728,9 +1744,13 @@ mod tests {
         // so `top = 0.8`. Every input below has luminance < 0.75 so the
         // luminance cap alone would NOT reject any of them.
         // Columns: (name, input rgb, scrubbed_when_off, scrubbed_when_on).
-        let inputs: [(&str, [f32; 3], bool, bool); 12] = [
+        let inputs: [(&str, [f32; 3], bool, bool); 17] = [
             ("magenta_garbage", [0.70, 0.05, 0.70], true, true),
             ("violet_garbage", [0.10, 0.10, 0.80], true, true),
+            ("lavender_probe_garbage", [0.50, 0.36, 0.72], true, true),
+            ("soft_lavender_bed_probe", [0.70, 0.50, 0.78], true, true),
+            ("pink_probe_door", [0.61, 0.37, 0.47], true, true),
+            ("rose_bed_probe", [0.40, 0.20, 0.32], true, true),
             ("acid_green_garbage", [0.05, 0.70, 0.05], false, true),
             ("electric_cyan_garbage", [0.02, 0.60, 0.70], false, true),
             ("neutral_daylight", [0.55, 0.54, 0.52], false, false),
@@ -1738,6 +1758,7 @@ mod tests {
             ("coastal_water", [0.22, 0.48, 0.56], false, false),
             ("deep_water", [0.16, 0.36, 0.58], false, false),
             ("warm_sunset", [0.75, 0.45, 0.22], false, false),
+            ("sunset_cloud_twilight", [0.72, 0.58, 0.62], false, false),
             ("warm_lamp", [0.78, 0.52, 0.28], false, false),
             ("natural_foliage_bounce", [0.28, 0.52, 0.24], false, false),
             ("deep_foliage_bounce", [0.24, 0.56, 0.22], false, false),
@@ -1799,7 +1820,7 @@ mod tests {
                             D3D12_HEAP_FLAG_NONE,
                             &D3D12_RESOURCE_DESC {
                                 Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                                Width: 12,
+                                Width: inputs.len() as u64,
                                 Height: 1,
                                 DepthOrArraySize: 1,
                                 MipLevels: 1,
@@ -1858,7 +1879,7 @@ mod tests {
                 up_light.Unmap(0, None);
 
                 up_depth.Map(0, None, Some(&mut ptr)).unwrap();
-                for i in 0..12usize {
+                for i in 0..inputs.len() {
                     ptr.cast::<f32>().add(i).write(0.1);
                 }
                 up_depth.Unmap(0, None);
@@ -1919,7 +1940,7 @@ mod tests {
                             Offset: 0,
                             Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
                                 Format: format,
-                                Width: 12,
+                                Width: inputs.len() as u32,
                                 Height: 1,
                                 Depth: 1,
                                 RowPitch: 256,
@@ -1987,7 +2008,7 @@ mod tests {
                     words[3] = 0.6f32.to_bits(); // radius
                     words[4] = 0.1f32.to_bits(); // near
                     words[5] = 0.45f32.to_bits(); // tan_y
-                    words[6] = 12; // width
+                    words[6] = inputs.len() as u32; // width
                     words[7] = 1; // height
                     words[8] = 0.04f32.to_bits(); // follow
                     words[9] = 4.0f32.to_bits(); // most
@@ -2027,7 +2048,7 @@ mod tests {
                     harness.submit_and_wait();
 
                     readback.Map(0, None, Some(&mut ptr)).unwrap();
-                    let got = std::slice::from_raw_parts(ptr.cast::<u32>(), 12);
+                    let got = std::slice::from_raw_parts(ptr.cast::<u32>(), inputs.len());
                     for (i, &(name, input_rgb, scrub_off, scrub_when_on)) in
                         inputs.iter().enumerate()
                     {

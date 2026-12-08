@@ -184,11 +184,16 @@ const SETTINGS: &[(&str, &str)] = &[
     ("CTAVI_REFRESH_ADD_SIFT", "1"),
     // Range-scoped memory remap lock (Darner #341): texture refreshes wait only for overlapping remaps.
     ("CTAVI_RANGE_LOCK", "1"),
-    // Light without the title's ray tracing
+    // Light without the title's ray tracing: stabilize indirect lighting (`AMBIENT_HOLD=0.08`)
+    // without flooding indoor rooms with bright outdoor screen mean through doorways/windows,
+    // and keep reflection stand-in low (`SPECULAR=0.25`) alongside air & water lighting.
     ("CTAVI_AMBIENT", "0.8"),
-    ("CTAVI_AMBIENT_AIR", "1"),
-    // (CTAVI_AMBIENT_SPECULAR off: its stand-in reflections took garbage colours, whole
-    // vehicles green or purple, 2026-11-28; F1 REFLECTION ESTIMATE turns it on)
+    ("CTAVI_AMBIENT_CAP", "1.15"),
+    ("CTAVI_AMBIENT_HOLD", "0.08"),
+    ("CTAVI_AMBIENT_AIR", "1.5"),
+    ("CTAVI_AMBIENT_AIR_ROOM", "1"),
+    ("CTAVI_AMBIENT_SPECULAR", "0.25"),
+    ("CTAVI_WATER_LIGHT", "1"),
     // Rays miss every node while the structure builder is off (no garbage
     // light from unbuilt structures: purple/magenta plants), and BVH-only passes are skipped
     ("CTAVI_BVH_MISS", "1"),
@@ -672,6 +677,11 @@ pub(crate) struct Play {
     reflex: String,
     #[arg(help = i18n::text("cli.play.fps"), long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..=1000))]
     fps: u32,
+    #[arg(skip)]
+    pub(crate) fps_explicit: bool,
+    /// Ray tracing mode (off, software, hardware).
+    #[arg(long, value_parser = ["off", "software", "hardware"])]
+    pub(crate) rt: Option<String>,
     #[arg(help = i18n::text("cli.play.set"), long = "set", value_name = "NAME=VALUE")]
     more: Vec<String>,
     #[arg(help = i18n::text("cli.play.preload"), long)]
@@ -1433,10 +1443,14 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     }
     let fg_type = saved("CTAVI_MENU_FG_TYPE").filter(|t| FG_TYPES.contains(t)).unwrap_or(&o.fg_type);
     let pc_fsr = fg_type == "fsr4";
-    let fps = saved("CTAVI_MENU_FPS")
-        .and_then(|f| f.parse::<u32>().ok())
-        .filter(|f| (1..=1000).contains(f))
-        .unwrap_or(o.fps);
+    let fps = if o.fps_explicit {
+        o.fps
+    } else {
+        saved("CTAVI_MENU_FPS")
+            .and_then(|f| f.parse::<u32>().ok())
+            .filter(|f| (1..=1000).contains(f))
+            .unwrap_or(o.fps)
+    };
     let reflex = match saved("CTAVI_REFLEX") {
         Some("" | "off") => "off",
         Some("on") => "on",
@@ -1553,8 +1567,8 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             s.insert(k.clone(), v.clone());
         }
     }
-    // One row for both kinds of ray tracing; `--set` below still sets either.
-    if let Some(rt) = saved(RT).filter(|r| ["off", "software", "hardware"].contains(r)) {
+    // One row for both kinds of ray tracing; explicit `--rt` and `--set` below override it.
+    if let Some(rt) = o.rt.as_deref().or_else(|| saved(RT).filter(|r| ["off", "software", "hardware"].contains(r))) {
         s.remove("CTAVI_BVH_BUILDER");
         s.remove("CTAVI_HW_RT");
         match rt {
@@ -1565,11 +1579,16 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     }
     // (`--set VICTORY_X=1`, the name from before the rename, sets `CTAVI_X`: scripts keep working.)
     let more: Vec<String> = o.more.iter().map(|m| ctavi_core::renamed::new_names(m)).collect();
+    let mut exact64_set = false;
     for (k, v) in more.iter().filter_map(|m| m.split_once('=')) {
-        if k.trim() == "CTAVI_TEXTURE_ROOM_PERCENT" {
+        let key = k.trim();
+        if key == "CTAVI_TEXTURE_ROOM_PERCENT" {
             s.remove("CTAVI_FRAMEGEN_ROOM_RESERVE");
         }
-        s.insert(k.trim().to_owned(), v.trim().to_owned());
+        if key == "CTAVI_EXACT64" {
+            exact64_set = true;
+        }
+        s.insert(key.to_owned(), v.trim().to_owned());
     }
     if s.get("CTAVI_REFLEX").is_some_and(|v| matches!(v.as_str(), "" | "off")) {
         s.remove("CTAVI_REFLEX");
@@ -1610,8 +1629,8 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         "off"
     };
     s.insert(RT.to_owned(), rt.to_owned());
-    // The default exact programs follow ray tracing; any other value set by hand stays.
-    if rt != "off" && s.get("CTAVI_EXACT64").is_some_and(|v| v == EXACT64_NO_RT) {
+    // The default exact programs follow ray tracing; any value set by hand stays.
+    if !exact64_set && rt != "off" && s.get("CTAVI_EXACT64").is_some_and(|v| v == EXACT64_NO_RT) {
         s.insert("CTAVI_EXACT64".to_owned(), EXACT64_RT.to_owned());
     }
     // ASPECT RATIO is a Series X row: a value saved there is not used on Series S.
@@ -2993,6 +3012,9 @@ fn restart_args(o: &Play) -> String {
         args.push("--framegen-ready".to_owned());
     }
     args.extend(["--fg-type".to_owned(), quoted(&o.fg_type), "--fps".to_owned(), o.fps.to_string()]);
+    if let Some(rt) = o.rt.as_deref() {
+        args.extend(["--rt".to_owned(), quoted(rt)]);
+    }
     if o.reflex != "off" {
         args.extend(["--reflex".to_owned(), quoted(&o.reflex)]);
     }
@@ -3563,6 +3585,8 @@ mod tests {
             fg_type: "auto".to_owned(),
             reflex: "off".to_owned(),
             fps: 1000,
+            fps_explicit: false,
+            rt: None,
             more: Vec::new(),
             preload: false,
         }
@@ -3847,8 +3871,9 @@ CTAVI_MENU_ULTRA=1
         assert_eq!(exact(&run("CTAVI_MENU_RT=software\r\n", &[])).as_deref(), Some(EXACT64_RT));
         assert_eq!(exact(&run("CTAVI_MENU_RT=hardware\r\n", &[])).as_deref(), Some(EXACT64_RT));
         assert_eq!(exact(&run("", &["CTAVI_HW_RT=1"])).as_deref(), Some(EXACT64_RT));
-        // Set by hand, it stays.
+        // Set by hand, it stays (even when matching EXACT64_NO_RT with RT on).
         assert_eq!(exact(&run("CTAVI_MENU_RT=hardware\r\n", &["CTAVI_EXACT64=71883e40"])).as_deref(), Some("71883e40"));
+        assert_eq!(exact(&run("CTAVI_MENU_RT=hardware\r\n", &[&format!("CTAVI_EXACT64={EXACT64_NO_RT}")])).as_deref(), Some(EXACT64_NO_RT));
         assert_eq!(exact(&run("", &["CTAVI_EXACT64=1"])).as_deref(), Some("1"));
     }
 
@@ -4046,6 +4071,22 @@ CTAVI_TEX_PARK_LESS_SETTLE=0
         let (s, _) = settings(&options(), &menu, Some(Path::new("x")));
         assert_eq!(s.get("CTAVI_FRAMEGEN").map(String::as_str), Some("1"));
         assert_eq!(s.get("CTAVI_TEX_PARK_LESS_SETTLE").map(String::as_str), Some("0"));
+    }
+
+    #[test]
+    fn explicit_fps_and_rt_override_saved_menu_values() {
+        let menu = parse_menu("CTAVI_MENU_FPS=1000\r\nCTAVI_MENU_RT=off\r\n");
+        let mut o = options();
+        o.fps = 60;
+        o.fps_explicit = true;
+        o.rt = Some("hardware".to_owned());
+        let (s, _) = settings(&o, &menu, Some(Path::new("x")));
+        assert_eq!(s.get("CTAVI_FRAME_INTERVAL_US").map(String::as_str), Some("16667"));
+        assert_eq!(s.get("CTAVI_MENU_FPS").map(String::as_str), Some("60"));
+        assert_eq!(s.get("CTAVI_HW_RT").map(String::as_str), Some("1"));
+        assert_eq!(s.get("CTAVI_MENU_RT").map(String::as_str), Some("hardware"));
+        assert_eq!(s.get("CTAVI_AMBIENT_CAP").map(String::as_str), Some("1.15"));
+        assert_eq!(s.get("CTAVI_AMBIENT_SPECULAR").map(String::as_str), Some("0.25"));
     }
 
     #[test]

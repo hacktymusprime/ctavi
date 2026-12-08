@@ -7304,20 +7304,21 @@ impl HostHeap {
 
     /// Makes every slot whose view names the console structure at
     /// `console_va` a view of the host structure at `host_va` (just built,
-    /// or made again in a larger buffer).
-    pub(crate) fn refresh_tlas(&self, console_va: u64, host_va: u64, kept: &ID3D12Resource) {
+    /// or made again elsewhere). Returns `true` if any slot was updated.
+    pub(crate) fn refresh_tlas(&self, console_va: u64, host_va: u64, kept: &ID3D12Resource) -> bool {
         if self.sampler || !self.has_tlas_slots.load(std::sync::atomic::Ordering::Acquire) {
-            return;
+            return false;
         }
         let matching: Vec<u32> = {
             let slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
             slots.iter().filter_map(|(&idx, &va)| (va == console_va).then_some(idx)).collect()
         };
         if matching.is_empty() {
-            return;
+            return false;
         }
-        let Some(host) = host() else { return };
+        let Some(host) = host() else { return false };
         let desc = tlas_srv(host_va);
+        let mut any = false;
         for index in matching {
             let _held = self.made.lock(index);
             let still = {
@@ -7331,7 +7332,9 @@ impl HostHeap {
             unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index)) };
             self.put(index);
             self.keep(index, Some(kept.clone()));
+            any = true;
         }
+        any
     }
 
     /// Whether slot `index` was made from no record: what [`HostHeap::mirror`]

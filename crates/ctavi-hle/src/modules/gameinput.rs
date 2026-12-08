@@ -3903,6 +3903,7 @@ mod host {
         /// The input snapshot for this poll and the HID connection owning each slot.
         pads: [Option<PadState>; PADS],
         hid_slots: [Option<u64>; PADS],
+        ps_cache: Vec<(u64, PadState)>,
         pad_activity: PadActivity,
     }
 
@@ -4192,14 +4193,22 @@ mod host {
                 let generic = super::generic::enabled();
                 let hid_mode = if sony == Mode::Off && generic { Mode::Auto } else { sony };
                 let previous_hid = self.hid_slots[0];
-                self.pads = super::playstation::slots(hid_mode, xinput, &mut self.hid_slots, || {
-                    let mut pads =
-                        if sony == Mode::Off { Vec::new() } else { super::playstation::pads() };
-                    if generic {
-                        pads.extend(super::generic::pads());
-                    }
-                    pads
-                });
+                self.pads = super::playstation::slots_into(
+                    hid_mode,
+                    xinput,
+                    &mut self.hid_slots,
+                    &mut self.ps_cache,
+                    |out| {
+                        if sony == Mode::Off {
+                            out.clear();
+                        } else {
+                            super::playstation::pads_into(out);
+                        }
+                        if generic {
+                            out.extend(super::generic::pads());
+                        }
+                    },
+                );
                 // A Stadia controller takes the first slot XInput and the
                 // PlayStation pads leave empty (`CTAVI_HID_PADS=0`: not).
                 if let Some(stadia) = super::stadia::latest()
@@ -4251,24 +4260,13 @@ mod host {
             {
                 return Vec::new();
             }
-            let mut down = scripted();
-            let scripted_keys = down.len();
-            if focused() {
-                // Left/right modifier keys only, as devices report them; no
-                // mouse buttons (below 0x08).
-                let held: Vec<u8> = (0x08..=0xFE_u8)
-                    .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
-                    // SAFETY: plain queries.
-                    .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
-                    .collect();
-                down.extend(held);
-            }
-            down.into_iter()
-                .enumerate()
-                .map(|(i, vk)| KeyState {
+            let down = scripted();
+            let mut keys: Vec<KeyState> = down
+                .iter()
+                .map(|&vk| KeyState {
                     // A scripted letter is the stand-in pad's key of that
                     // name, where a US layout has it (`pad_key`).
-                    scan_code: (i < scripted_keys).then_some(vk).and_then(super::letter_position).unwrap_or_else(|| {
+                    scan_code: super::letter_position(vk).unwrap_or_else(|| {
                         // SAFETY: plain query.
                         unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) }
                     }),
@@ -4277,7 +4275,24 @@ mod host {
                     // the title reads scan codes and virtual keys only.
                     ..Default::default()
                 })
-                .collect()
+                .collect();
+            if focused() {
+                // Left/right modifier keys only, as devices report them; no
+                // mouse buttons (below 0x08).
+                keys.extend(
+                    (0x08..=0xFE_u8)
+                        .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
+                        // SAFETY: plain queries.
+                        .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
+                        .map(|vk| KeyState {
+                            // SAFETY: plain query.
+                            scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
+                            virtual_key: vk,
+                            ..Default::default()
+                        }),
+                );
+            }
+            keys
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {

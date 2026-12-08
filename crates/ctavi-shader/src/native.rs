@@ -187,26 +187,171 @@ impl NativeProgram {
         self.code_for_ir().into_owned()
     }
 
-    /// Borrows the stored code when there are no export words to replace.
+    /// Borrows the stored code when there are no export words or vertex patches to replace.
     pub(crate) fn code_for_ir(&self) -> Cow<'_, [u8]> {
-        let StageIo::Ps { patches, .. } = &self.io else {
-            return Cow::Borrowed(&self.code);
+        let ps_patches = match &self.io {
+            StageIo::Ps { patches, .. } => patches
+                .iter()
+                .filter(|patch| {
+                    let _ = patch.offset as usize * 4;
+                    !patch.code.is_empty()
+                })
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
         };
-        if patches.iter().all(|patch| {
-            // Keep the original checked offset arithmetic even for empty patches.
-            let _ = patch.offset as usize * 4;
-            patch.code.is_empty()
-        }) {
+        let patches = self.code_patches();
+        if ps_patches.is_empty() && patches.is_empty() {
             return Cow::Borrowed(&self.code);
         }
         let mut code = self.code.clone();
-        for p in patches {
+        for p in ps_patches {
             let at = p.offset as usize * 4;
             for (i, word) in p.code.iter().enumerate() {
                 code[at + 4 * i..at + 4 * i + 4].copy_from_slice(&word.to_le_bytes());
             }
         }
+        for &(from, to, words) in &patches {
+            const S_NOP: u32 = 0xBF80_0000;
+            for (i, off) in (from..to).step_by(4).enumerate() {
+                let word = words.get(i).copied().unwrap_or(S_NOP);
+                code[off..off + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
         Cow::Owned(code)
+    }
+
+    /// Exact GFX10 byte patches ported from larp (`by_hash/code.rs`) for water resolve
+    /// and volumetric transmission shaders before IR building.
+    fn code_patches(&self) -> Vec<(usize, usize, &'static [u32])> {
+        struct PatchSpec {
+            stage: HwStage,
+            len: usize,
+            fnv: u64,
+            from: usize,
+            to: usize,
+            words: &'static [u32],
+        }
+        const VS_WATER_RESOLVE: &[u32] = &[
+            0x7E0A_540F, // 1a4 v_rcp_f32 v5, s15
+            0x7E02_0D01, // 1a8 v_cvt_f32_u32 v1, v1
+            0x7E04_0D02, // 1ac v_cvt_f32_u32 v2, v2
+            0x2C06_0682, // 1b0 v_lshrrev_b32 v3, 2, v3
+            0x1608_0686, // 1b4 v_mul_u32_u24 v4, 6, v3
+            0x4C06_0900, // 1b8 v_sub_nc_u32 v3, v0, v4
+            0x7E08_540E, // 1bc v_rcp_f32 v4, s14
+            0x4A06_0681, // 1c0 v_add_nc_u32 v3, 1, v3
+            0x2C06_0681, // 1c4 v_lshrrev_b32 v3, 1, v3
+            0x3606_0682, // 1c8 v_and_b32 v3, 2, v3
+            0x4A00_0700, // 1cc v_add_nc_u32 v0, v0, v3
+            0x0E08_08FF, // 1d0 v_mul_legacy_f32 v4, lit(0x43800000), v4
+            0x4380_0000, // 1d4
+            0xBF80_0000, // 1d8 s_nop 0
+        ];
+        const S_NOP_ONLY: &[u32] = &[0xBF80_0000];
+        // TV_Tiled_LocalLights (6f225b641c5b0708): move scalar wave bits directly without
+        // v_readfirstlane_b32 stalls across inactive host waves.
+        const TV_LOCAL_LIGHTS_LOOP: &[u32] = &[
+            0xBED8_0300, // 3030 s_mov_b32 s88, s0
+            0xBF82_0002, // 3034 s_branch 2 (to 0x3040)
+            0xBED8_0306, // 3038 s_mov_b32 s88, s6
+        ];
+        const SPECS: &[PatchSpec] = &[
+            // VS_WaterResolveTiled_Variant (24abbd85477b8da6)
+            PatchSpec {
+                stage: HwStage::Vs,
+                len: 704,
+                fnv: 0x38bf_6bf8_a176_2414,
+                from: 0x1a4,
+                to: 0x1dc,
+                words: VS_WATER_RESOLVE,
+            },
+            // CS_TV_Tiled (5dc3b25986622949): all water lanes write LDS[0]=0, LDS[4]=-1 so
+            // dry thread-0 tiles do not leave uninitialized shoreline depth min/max bounds.
+            PatchSpec {
+                stage: HwStage::Cs,
+                len: 14528,
+                fnv: 0xdd96_a4a9_16a1_62b7,
+                from: 0x224,
+                to: 0x228,
+                words: S_NOP_ONLY,
+            },
+            // TV_Tiled_LocalLights (6f225b641c5b0708): same dry-thread-0 LDS init fix + loop fix.
+            PatchSpec {
+                stage: HwStage::Cs,
+                len: 22592,
+                fnv: 0x8ea4_3934_218a_8a8f,
+                from: 0x238,
+                to: 0x23c,
+                words: S_NOP_ONLY,
+            },
+            PatchSpec {
+                stage: HwStage::Cs,
+                len: 22592,
+                fnv: 0x8ea4_3934_218a_8a8f,
+                from: 0x3030,
+                to: 0x3044,
+                words: TV_LOCAL_LIGHTS_LOOP,
+            },
+            // CS_TransmissionVolumetrics (6871d6e4b3ac9a10): both copies' thread-0 LDS init.
+            PatchSpec {
+                stage: HwStage::Cs,
+                len: 44800,
+                fnv: 0x19f9_5310_bb6c_3a94,
+                from: 0x1c0,
+                to: 0x1c4,
+                words: S_NOP_ONLY,
+            },
+            PatchSpec {
+                stage: HwStage::Cs,
+                len: 44800,
+                fnv: 0x19f9_5310_bb6c_3a94,
+                from: 0x58b8,
+                to: 0x58bc,
+                words: S_NOP_ONLY,
+            },
+            // CS_TransmissionVolumetrics_VolumePortalsOnly (a10179ab7eda0dc3): both copies' init.
+            PatchSpec {
+                stage: HwStage::Cs,
+                len: 44032,
+                fnv: 0x3167_8bb5_96b1_579e,
+                from: 0x1c0,
+                to: 0x1c4,
+                words: S_NOP_ONLY,
+            },
+            PatchSpec {
+                stage: HwStage::Cs,
+                len: 44032,
+                fnv: 0x3167_8bb5_96b1_579e,
+                from: 0x5728,
+                to: 0x572c,
+                words: S_NOP_ONLY,
+            },
+        ];
+
+        let mut matching = Vec::new();
+        let mut fnv_cached = None;
+        for spec in SPECS {
+            if self.stage != spec.stage || self.code.len() != spec.len || self.code.len() < spec.to {
+                continue;
+            }
+            let fnv = *fnv_cached.get_or_insert_with(|| {
+                self.code.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+                    (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+                })
+            });
+            if fnv == spec.fnv {
+                matching.push((spec.from, spec.to, spec.words));
+            }
+        }
+        matching
+    }
+
+    #[cfg(test)]
+    fn water_resolve_patch(&self) -> Option<(usize, &'static [u32])> {
+        self.code_patches()
+            .into_iter()
+            .find(|_| self.stage == HwStage::Vs)
+            .map(|(from, _, words)| (from, words))
     }
 }
 
@@ -1933,5 +2078,27 @@ mod tests {
         // group, no RSRC2.
         assert!(loose_compute(&packet([0x49ef, 0, 1], 0), &code, &loose_v3()).is_err());
         assert!(loose_compute(&packet([64, 32, 1], 0x8c), &code, &loose_v3()).is_err());
+    }
+
+    #[test]
+    fn water_resolve_patch_matches_exact_length_and_stage() {
+        let mut p = NativeProgram {
+            stage: HwStage::Vs,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Vs {
+                inputs: vec![],
+                outputs: vec![],
+            },
+            code: vec![0; 704],
+        };
+        assert_eq!(p.water_resolve_patch(), None);
+        assert!(p.code_patches().is_empty());
+        assert!(matches!(p.code_for_ir(), Cow::Borrowed(_)));
+        p.stage = HwStage::Ps;
+        assert_eq!(p.water_resolve_patch(), None);
+        assert!(p.code_patches().is_empty());
     }
 }

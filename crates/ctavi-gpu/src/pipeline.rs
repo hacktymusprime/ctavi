@@ -656,7 +656,7 @@ impl Pipeline {
                 let ps = self.shaders.iter().position(|s| s.stage == "pixel")?;
                 let mut shaders = self.shaders.clone();
                 shaders[ps] = shaders[ps].masked();
-                let graphics = self.host.graphics.as_deref().map(|g| Box::new(g.clone()));
+                let graphics = self.host.graphics.clone();
                 Some(Arc::new(make::Pending::new(shaders, graphics)))
             })
             .as_ref();
@@ -824,7 +824,7 @@ fn hand_out(
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
-    let host = make::adopt(make::Pending::new(shaders.clone(), graphics));
+    let host = make::adopt(make::Pending::new(shaders.clone(), graphics.map(Arc::from)));
     #[cfg(windows)]
     known::note(host.key(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]

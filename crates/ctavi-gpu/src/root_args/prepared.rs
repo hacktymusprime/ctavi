@@ -11,6 +11,7 @@ pub(crate) enum Argument<'a> {
 }
 
 impl Argument<'_> {
+    #[cfg(test)]
     fn needed(self, held: Option<&mut RootArgs>) -> bool {
         let Some(held) = held else { return true };
         match self {
@@ -20,18 +21,33 @@ impl Argument<'_> {
     }
 
     pub(crate) fn emit(self, list: &ID3D12GraphicsCommandList, compute: bool, held: Option<&mut RootArgs>) {
-        if !self.needed(if compute { None } else { held }) {
-            return;
-        }
+        let span = match (self, if compute { None } else { held }) {
+            (Self::Constants { param, values }, Some(held)) => {
+                let range = held.constants_span(param, values);
+                if range.is_empty() {
+                    return;
+                }
+                Some(range)
+            }
+            (Self::View { param, kind, value }, Some(held)) => {
+                if !held.view(param, kind, value) {
+                    return;
+                }
+                None
+            }
+            (_, None) => None,
+        };
         // SAFETY: callers provide an open list with a matching root signature,
         // valid parameter values and resources retained through execution.
         unsafe {
             match self {
                 Self::Constants { param, values } => {
+                    let range = span.unwrap_or(0..values.len());
+                    let changed = &values[range.clone()];
                     if compute {
-                        list.SetComputeRoot32BitConstants(param, values.len() as u32, values.as_ptr().cast(), 0);
+                        list.SetComputeRoot32BitConstants(param, changed.len() as u32, changed.as_ptr().cast(), range.start as u32);
                     } else {
-                        list.SetGraphicsRoot32BitConstants(param, values.len() as u32, values.as_ptr().cast(), 0);
+                        list.SetGraphicsRoot32BitConstants(param, changed.len() as u32, changed.as_ptr().cast(), range.start as u32);
                     }
                 }
                 Self::View { param, kind, value } => {

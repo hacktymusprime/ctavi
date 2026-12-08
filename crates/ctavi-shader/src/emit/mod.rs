@@ -1166,6 +1166,10 @@ fn emit_strict(
             && !driver_loop
             && !lower::wide_fallback_skipped()
             && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64);
+        // The form with every skip left out that the code after it cannot see
+        // ([`ir::without_skips`]): made where it is first tried, taken again later.
+        let deep_on = std::env::var_os("CTAVI_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+        let mut deep = None;
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -1191,16 +1195,20 @@ fn emit_strict(
                 // a program it does not take goes on as without it.
                 let several = matches!(native.io, crate::native::StageIo::Cs(cs)
                     if cs.threads.iter().product::<u32>() > 64 && cs.threads.iter().product::<u32>() % 64 == 0);
-                let deep_on = std::env::var_os("CTAVI_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
-                let deep = if several && deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
+                let deep_ref = if several && deep_on {
+                    deep.get_or_insert_with(|| form("without skips, scalars followed", ir::without_skips(p, true))).as_ref()
+                } else {
+                    None
+                };
                 let bases = [
-                    deep.as_ref().map(|f| &f.0),
+                    deep_ref.map(|f| &f.0),
                     forms[1].1.as_ref().map(|f| &f.0),
                     forms[0].1.as_ref().map(|f| &f.0),
                     Some(p),
                 ];
                 if several && let Some(base) = bases.into_iter().flatten().next() {
-                    let again = widen(c, native, base, why, WidenMode::All, true);
+                    let first = std::ptr::eq(base, p).then_some((st, io, res));
+                    let again = widen_with(c, native, base, why, WidenMode::All, true, first);
                     report("wave-wide branches, halves meeting on their own (CTAVI_PAIR_FIRST)", &again);
                     if done(&again) {
                         return again.map(|(shader, _)| shader);
@@ -1229,9 +1237,12 @@ fn emit_strict(
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
                 // lane runs, where the two host waves can exchange.
                 // (`CTAVI_WAVE_DEEP_SKIPS=0` and `CTAVI_WAVE_WIDE=0` turn the two off.)
-                let deep_on = std::env::var_os("CTAVI_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
-                let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
-                if let Some((p, st, io, res)) = &deep {
+                let deep_ref = if deep_on {
+                    deep.get_or_insert_with(|| form("without skips, scalars followed", ir::without_skips(p, true))).as_ref()
+                } else {
+                    None
+                };
+                if let Some((p, st, io, res)) = deep_ref {
                     let again = emit_program(c, native, p, st, io, res);
                     report("without skips, scalars followed", &again);
                     if done(&again) {
@@ -1254,12 +1265,13 @@ fn emit_strict(
                 // ([`widen`]), at two group barriers per such branch.
                 if wide_on || driver_loop || defrag || safe_single_wave {
                     let bases = [
-                        deep.as_ref().map(|f| &f.0),
+                        deep_ref.map(|f| &f.0),
                         forms[1].1.as_ref().map(|f| &f.0),
                         forms[0].1.as_ref().map(|f| &f.0),
                         Some(p),
                     ];
                     if let Some(base) = bases.into_iter().flatten().next() {
+                        let first = std::ptr::eq(base, p).then_some((st, io, res));
                         let mode = if wide_on || defrag {
                             WidenMode::All
                         } else if driver_loop {
@@ -1268,9 +1280,9 @@ fn emit_strict(
                             WidenMode::SafeSingleWave
                         };
                         let again = if defrag {
-                            lower::with_half_meets(|| widen(c, native, base, why, mode, wide_on))
+                            lower::with_half_meets(|| widen_with(c, native, base, why, mode, wide_on, first))
                         } else {
-                            widen(c, native, base, why, mode, wide_on)
+                            widen_with(c, native, base, why, mode, wide_on, first)
                         };
                         report("wave-wide branches", &again);
                         if done(&again) {
@@ -1334,16 +1346,20 @@ fn emit_strict(
             if cs.threads.iter().product::<u32>() > 64 && cs.threads.iter().product::<u32>() % 64 == 0);
         let wide_off = wide_option.as_ref().is_some_and(|v| v == "0");
         if several && !wide_on && !wide_off && !skipped && lower::pair::pair_allowed() {
-            let deep_on = std::env::var_os("CTAVI_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
-            let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
+            let deep_ref = if deep_on {
+                deep.get_or_insert_with(|| form("without skips, scalars followed", ir::without_skips(p, true))).as_ref()
+            } else {
+                None
+            };
             let bases = [
-                deep.as_ref().map(|f| &f.0),
+                deep_ref.map(|f| &f.0),
                 forms[1].1.as_ref().map(|f| &f.0),
                 forms[0].1.as_ref().map(|f| &f.0),
                 Some(p),
             ];
             if let Some(base) = bases.into_iter().flatten().next() {
-                let again = widen(c, native, base, why, WidenMode::All, true);
+                let first = std::ptr::eq(base, p).then_some((st, io, res));
+                let again = widen_with(c, native, base, why, WidenMode::All, true, first);
                 report("wave-wide branches, halves meeting on their own", &again);
                 if done(&again) {
                     return again.map(|(shader, _)| shader);
@@ -1384,7 +1400,15 @@ fn emit_strict(
                 // (not the reflections' and screen probes' programs: see `skipped` above)
                 && (!lower::wide_fallback_skipped() || std::env::var_os("CTAVI_WAVE_WIDE").is_some_and(|v| v == "1")) =>
         {
-            let again = widen(c, native, p, std::env::var_os("CTAVI_WAVE_WHY").is_some(), WidenMode::All, false);
+            let again = widen_with(
+                c,
+                native,
+                p,
+                std::env::var_os("CTAVI_WAVE_WHY").is_some(),
+                WidenMode::All,
+                false,
+                Some((st, io, res)),
+            );
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -1882,6 +1906,7 @@ fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<HostShader
 /// waves, those decide differently and a group barrier inside such a branch would wait for
 /// threads that never come: the host waves of each console wave meet on their own there
 /// ([`lower::with_pair_meetings`]; whole console waves only), when `groups` allows it.
+#[cfg(test)]
 fn widen(
     c: &Container,
     native: &NativeProgram,
@@ -1889,6 +1914,20 @@ fn widen(
     why: bool,
     mode: WidenMode,
     groups: bool,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    widen_with(c, native, p, why, mode, groups, None)
+}
+
+/// [`widen`]; `first`: the caller's structure, IO, and resources of `p` (`structure(p)`, no branch
+/// wide), taken for the first round rather than made again.
+fn widen_with(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    why: bool,
+    mode: WidenMode,
+    groups: bool,
+    first: Option<(&structure::Structured, &io::Io, &resource::Resources)>,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
@@ -1923,15 +1962,23 @@ fn widen(
         idx
     });
     let mut wide: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut first = first;
     loop {
-        let st = structure::structure_wide(p, &wide)?;
-        let io = io::raise(p, native)?;
-        let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+        let (made_st, made_io, made_res);
+        let (st, io, res) = match first.take() {
+            Some(f) => f,
+            None => {
+                made_st = structure::structure_wide(p, &wide)?;
+                made_io = io::raise(p, native)?;
+                made_res = resource::track(p, &native.layout, native.stage, Some(&made_st))?;
+                (&made_st, &made_io, &made_res)
+            }
+        };
         lower::take_needs();
         let r = if pairs {
-            lower::with_pair_meetings(|| emit_program(c, native, p, &st, &io, &res))
+            lower::with_pair_meetings(|| emit_program(c, native, p, st, io, res))
         } else {
-            emit_program(c, native, p, &st, &io, &res)
+            emit_program(c, native, p, st, io, res)
         };
         let needs = lower::take_needs();
         // (or translated for 64-lane waves still: shared memory read and written where not
@@ -1960,7 +2007,7 @@ fn widen(
             }
             return r;
         }
-        let around = || lower::branches_around(&st, &needs);
+        let around = || lower::branches_around(st, &needs);
         let more: Vec<usize> = if pairs { lower::with_pair_meetings(around) } else { around() }
             .unwrap_or_default()
             .into_iter()
@@ -1973,7 +2020,7 @@ fn widen(
             return r;
         }
         if let Some(rpo) = &rpo
-            && !safe_single_wave_widen(p, &st, rpo, &needs, &more, why)
+            && !safe_single_wave_widen(p, st, rpo, &needs, &more, why)
         {
             return r;
         }

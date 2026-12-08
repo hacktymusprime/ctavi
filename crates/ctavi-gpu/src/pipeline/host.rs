@@ -36,6 +36,12 @@ pub(crate) struct GraphicsState {
     pub(super) samples: DXGI_SAMPLE_DESC,
 }
 
+// SAFETY: `inputs`'s `SemanticName` pointers reference the `CString` heap buffers owned by
+// `names`; after construction the state is only read.
+unsafe impl Send for GraphicsState {}
+// SAFETY: as above.
+unsafe impl Sync for GraphicsState {}
+
 impl Clone for GraphicsState {
     /// A copy whose input elements name its own copies of the names.
     fn clone(&self) -> Self {

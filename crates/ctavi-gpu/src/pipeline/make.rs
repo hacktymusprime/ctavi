@@ -35,7 +35,7 @@ use super::host::{GraphicsState, HostPipeline};
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
-    pub(crate) graphics: Option<Box<GraphicsState>>,
+    pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
@@ -289,6 +289,37 @@ fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
         && shaders.iter().any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
 }
 
+/// Explicit `"force"` values for `CTAVI_RT_SKIP_DEAD`, `CTAVI_RT_SKIP_TRACE`,
+/// and `CTAVI_RT_SKIP_GATHER_COPY` override the active-builder gate for A/B
+/// isolation without changing the default `"1"` behavior.
+fn dead_rt_forced(
+    skip_dead: Option<&std::ffi::OsStr>,
+    skip_trace: Option<&std::ffi::OsStr>,
+    skip_gather_copy: Option<&std::ffi::OsStr>,
+) -> DeadRtPolicy {
+    let forced = |v: Option<&std::ffi::OsStr>| v.is_some_and(|s| s == "force");
+    DeadRtPolicy {
+        skip_dead: forced(skip_dead),
+        skip_trace: forced(skip_trace),
+        skip_gather_copy: forced(skip_gather_copy),
+    }
+}
+
+/// Whether `CS_RaytracingResolve` pipelines are skipped.
+/// Without a builder, skipped unless `CTAVI_RT_RESOLVE=1`; `"force0"` skips
+/// even when the software builder or `CTAVI_HW_RT=1` is active.
+fn resolve_skipped(builder: bool, env: Option<&std::ffi::OsStr>) -> bool {
+    if env.is_some_and(|v| v == "force0") {
+        return true;
+    }
+    if builder {
+        return false;
+    }
+    // Without BVH, ~1,000 CS_RaytracingResolve shaders shade no hits while
+    // clogging the cold compiler queue; skip unless CTAVI_RT_RESOLVE=1.
+    env.is_none_or(|v| v == "0")
+}
+
 fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in CTAVI_LEAVE_OUT, left out");
@@ -300,12 +331,12 @@ fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static s
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
         let builder = std::env::var_os("CTAVI_BVH_BUILDER").is_some_and(|v| v == "1")
             || crate::hwrt::requested();
-        if builder {
-            return false;
+        let env = std::env::var_os("CTAVI_RT_RESOLVE");
+        let skip = resolve_skipped(builder, env.as_deref());
+        if builder && skip {
+            tracing::warn!("CS_RaytracingResolve left out despite active RT (CTAVI_RT_RESOLVE=force0)");
         }
-        // Without BVH, ~1,000 CS_RaytracingResolve shaders shade no hits while
-        // clogging the cold compiler queue; skip unless CTAVI_RT_RESOLVE=1.
-        std::env::var_os("CTAVI_RT_RESOLVE").is_none_or(|v| v == "0")
+        skip
     });
     if skip_rt && named(shaders, b"CS_RaytracingResolve") {
         return Some("shades ray-tracing hits without BVH, left out");
@@ -322,7 +353,29 @@ fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static s
     if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
         return Some("ray activation shader without BVH, left out");
     }
-    if let Some(reason) = dead_rt_left_out(shaders, dead_rt) {
+    static FORCED_DEAD_RT: OnceLock<DeadRtPolicy> = OnceLock::new();
+    let forced = *FORCED_DEAD_RT.get_or_init(|| {
+        let policy = dead_rt_forced(
+            std::env::var_os("CTAVI_RT_SKIP_DEAD").as_deref(),
+            std::env::var_os("CTAVI_RT_SKIP_TRACE").as_deref(),
+            std::env::var_os("CTAVI_RT_SKIP_GATHER_COPY").as_deref(),
+        );
+        if policy.skip_dead || policy.skip_trace || policy.skip_gather_copy {
+            tracing::warn!(
+                skip_dead = policy.skip_dead,
+                skip_trace = policy.skip_trace,
+                skip_gather_copy = policy.skip_gather_copy,
+                "forced dead-RT skip active despite RT mode (=force)"
+            );
+        }
+        policy
+    });
+    let effective_dead_rt = DeadRtPolicy {
+        skip_dead: dead_rt.skip_dead || forced.skip_dead,
+        skip_trace: dead_rt.skip_trace || forced.skip_trace,
+        skip_gather_copy: dead_rt.skip_gather_copy || forced.skip_gather_copy,
+    };
+    if let Some(reason) = dead_rt_left_out(shaders, effective_dead_rt) {
         return Some(reason);
     }
     None
@@ -371,13 +424,32 @@ impl Pending {
         pending
     }
 
-    pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
+    pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>) -> Pending {
         Self::new_with(shaders, graphics, DeadRtPolicy::current())
+    }
+
+    /// Like [`Pending::new`], reusing a pre-formatted `GraphicsState::describe()` string.
+    pub(crate) fn new_described(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Arc<GraphicsState>>,
+        described: &str,
+    ) -> Pending {
+        Self::new_with_described(shaders, graphics, described, DeadRtPolicy::current())
     }
 
     fn new_with(
         shaders: Vec<Arc<Shader>>,
-        graphics: Option<Box<GraphicsState>>,
+        graphics: Option<Arc<GraphicsState>>,
+        dead_rt: DeadRtPolicy,
+    ) -> Pending {
+        let described = graphics.as_deref().map(GraphicsState::describe);
+        Self::new_with_described(shaders, graphics, described.as_deref().unwrap_or(""), dead_rt)
+    }
+
+    fn new_with_described(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Arc<GraphicsState>>,
+        described: &str,
         dead_rt: DeadRtPolicy,
     ) -> Pending {
         let mut key = blake3::Hasher::new();
@@ -386,7 +458,7 @@ impl Pending {
             key.update(s.hash.as_bytes());
         }
         let family = family_of(&key);
-        key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        key.update(described.as_bytes());
         let scene_input = scene_input(&shaders);
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
@@ -1092,8 +1164,8 @@ fn prefetch() {
             let recipes = super::known::recipes(&dir, &wanted);
             let described = recipes.len();
             let mut started = 0;
-            for (shaders, graphics) in recipes {
-                let p = adopt(Pending::new(shaders, graphics));
+            for (shaders, graphics, described) in recipes {
+                let p = adopt(Pending::new_described(shaders, graphics, &described));
                 if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED && p.made.get().is_none() {
                     started += 1;
                 }
@@ -3260,6 +3332,28 @@ mod tests {
                 skip_gather_copy: false,
             }
         );
+        assert_eq!(
+            dead_rt_forced(Some(s("1")), Some(s("1")), Some(s("1"))),
+            DeadRtPolicy {
+                skip_dead: false,
+                skip_trace: false,
+                skip_gather_copy: false,
+            }
+        );
+        assert_eq!(
+            dead_rt_forced(Some(s("force")), Some(s("1")), Some(s("force"))),
+            DeadRtPolicy {
+                skip_dead: true,
+                skip_trace: false,
+                skip_gather_copy: true,
+            }
+        );
+        assert!(!resolve_skipped(true, None));
+        assert!(!resolve_skipped(true, Some(s("0"))));
+        assert!(resolve_skipped(true, Some(s("force0"))));
+        assert!(resolve_skipped(false, None));
+        assert!(resolve_skipped(false, Some(s("0"))));
+        assert!(!resolve_skipped(false, Some(s("1"))));
     }
 
     #[test]
@@ -3454,7 +3548,7 @@ mod tests {
             g.topology = windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
             g.depth.DepthEnable = false.into();
         }
-        Pending::new(vec![shader("vertex", hashes[0]), shader("pixel", hashes[1])], Some(Box::new(g)))
+        Pending::new(vec![shader("vertex", hashes[0]), shader("pixel", hashes[1])], Some(Arc::new(g)))
     }
 
     /// `CTAVI_PIPELINE_DRAW_ONCE_MS`: 100 ms unless set; 0 is no cap.

@@ -1274,7 +1274,8 @@ fn divergent_broadcast_quad_read_is_guarded() {
         mesh_stride: 0,
     };
     let bad = std::collections::HashMap::new();
-    let mut l = Lower::new(&parts, &bad);
+    let fixed = super::Fixed::new(&parts);
+    let mut l = Lower::new(&parts, &fixed, &bad);
     let ballot = "dx.op.waveActiveBallot";
 
     // A one-source broadcast in a block not every lane runs takes the guard.
@@ -1327,7 +1328,8 @@ fn scrub_nan_uses_bitwise_iuge_and_clamp_hdr_replaces_nan_with_zero() {
         mesh_stride: 0,
     };
     let bad = std::collections::HashMap::new();
-    let mut l = Lower::new(&parts, &bad);
+    let fixed = super::Fixed::new(&parts);
+    let mut l = Lower::new(&parts, &fixed, &bad);
 
     let sample = l.s.m.f32(1.5f32.to_bits());
     let zero = l.s.m.f32(0);

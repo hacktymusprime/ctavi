@@ -429,11 +429,27 @@ pub fn keys(dir: &Path) -> Vec<String> {
     try_keys(dir).unwrap_or_default()
 }
 
+/// Formats 16 key bytes as 32 lowercase ASCII hex digits on the stack.
+fn hex_16(bytes: &[u8; 16]) -> [u8; 32] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 32];
+    for (i, &b) in bytes.iter().enumerate() {
+        out[i * 2] = HEX[usize::from(b >> 4)];
+        out[i * 2 + 1] = HEX[usize::from(b & 0x0f)];
+    }
+    out
+}
+
 /// Read the keys without hiding I/O errors. A missing journal is a fresh cache.
 pub fn try_keys(dir: &Path) -> io::Result<Vec<String>> {
     let mut all = Vec::new();
     walk_pipelines(dir, |_, e| {
-        all.push(e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
+        if let Some(id) = e.first_chunk::<16>() {
+            let hex = hex_16(id);
+            all.push(String::from_utf8_lossy(&hex).into_owned());
+        } else {
+            all.push(String::new());
+        }
     })?;
     Ok(all)
 }
@@ -580,10 +596,31 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
     }
 }
 
-/// The shaders and graphics states of the pipelines known in `dir` whose keys
-/// `wanted` holds (as the early list writes them), in the file's order.
+/// Deduplicates identical serialized `GraphicsState` slices across the book
+/// into shared `Arc<GraphicsState>` instances and cached `describe()` text.
+#[derive(Default)]
+struct GraphicsStates<'a>(HashMap<&'a [u8], (Arc<GraphicsState>, String)>);
+
+impl<'a> GraphicsStates<'a> {
+    fn get(&mut self, raw: &'a [u8]) -> Option<(Arc<GraphicsState>, String)> {
+        if let Some((state, desc)) = self.0.get(raw) {
+            return Some((Arc::clone(state), desc.clone()));
+        }
+        let state = Arc::new(GraphicsState::get(raw)?);
+        let desc = state.describe();
+        self.0.insert(raw, (Arc::clone(&state), desc.clone()));
+        Some((state, desc))
+    }
+}
+
+/// The shaders and graphics states (with preformatted `describe()` text) of
+/// the pipelines known in `dir` whose keys `wanted` holds (as the early list
+/// writes them), in the file's order.
 #[allow(clippy::type_complexity)]
-pub(super) fn recipes(dir: &Path, wanted: &HashSet<String>) -> Vec<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
+pub(super) fn recipes(
+    dir: &Path,
+    wanted: &HashSet<String>,
+) -> Vec<(Vec<Arc<Shader>>, Option<Arc<GraphicsState>>, String)> {
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| {
         places.insert(hash, (stage, at, len));
@@ -592,8 +629,10 @@ pub(super) fn recipes(dir: &Path, wanted: &HashSet<String>) -> Vec<(Vec<Arc<Shad
     let mut entries = Vec::new();
     // (A failed read leaves the entries read before it.)
     let _ = walk_pipelines(dir, |_, bytes| {
-        let key: String = bytes.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect();
-        if wanted.contains(&key) {
+        let Some(id) = bytes.first_chunk::<16>() else { return };
+        let hex = hex_16(id);
+        let Ok(key) = std::str::from_utf8(&hex) else { return };
+        if wanted.contains(key) {
             entries.push(bytes.to_vec());
         }
     });
@@ -604,14 +643,26 @@ pub(super) fn recipes(dir: &Path, wanted: &HashSet<String>) -> Vec<(Vec<Arc<Shad
         file.read_exact(&mut bytes).ok()?;
         Some(bytes)
     };
-    entries.iter().filter_map(|entry| parse(entry, &mut read)).collect()
+    let mut states = GraphicsStates::default();
+    entries.iter().filter_map(|entry| parse_cached(entry, &mut read, &mut states)).collect()
 }
 
 #[allow(clippy::type_complexity)]
 fn parse(
     entry: &[u8],
     read: &mut impl FnMut(&[u8; 32]) -> Option<Vec<u8>>,
-) -> Option<(Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
+) -> Option<(Vec<Arc<Shader>>, Option<Arc<GraphicsState>>)> {
+    let mut states = GraphicsStates::default();
+    let (shaders, graphics, _) = parse_cached(entry, read, &mut states)?;
+    Some((shaders, graphics))
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_cached<'a>(
+    entry: &'a [u8],
+    read: &mut impl FnMut(&[u8; 32]) -> Option<Vec<u8>>,
+    states: &mut GraphicsStates<'a>,
+) -> Option<(Vec<Arc<Shader>>, Option<Arc<GraphicsState>>, String)> {
     let mut rest = entry.get(16..)?;
     let (&count, after) = rest.split_first()?;
     rest = after;
@@ -624,11 +675,14 @@ fn parse(
         shaders.push(super::shader(STAGES.get(usize::from(head[0]))?, &read(&hash)?));
     }
     let (&graphics, rest) = rest.split_first()?;
-    let g = match graphics {
-        0 => None,
-        _ => Some(Box::new(GraphicsState::get(rest)?)),
+    let (g, desc) = match graphics {
+        0 => (None, String::new()),
+        _ => {
+            let (state, desc) = states.get(rest)?;
+            (Some(state), desc)
+        }
     };
-    Some((shaders, g))
+    Some((shaders, g, desc))
 }
 
 /// Calls `$f` with each number of a graphics state but its input elements',
@@ -744,7 +798,11 @@ impl GraphicsState {
         }
         numbers!(g, read);
         let (&count, mut rest) = rest.split_first()?;
-        let mut elements = Vec::new();
+        // Each input element consumes at least 1 byte (name length) + 24 bytes of descriptors.
+        if usize::from(count) > 64 || usize::from(count) * 25 > rest.len() {
+            return None;
+        }
+        let mut elements = Vec::with_capacity(usize::from(count));
         for _ in 0..count {
             let (&len, after) = rest.split_first()?;
             let (name, after) = after.split_at_checked(usize::from(len))?;
@@ -1206,5 +1264,31 @@ mod tests {
         assert!(locked.pending.is_empty());
         assert_eq!(locked.pending_bytes, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hex_16_and_graphics_states_dedup_work() {
+        assert_eq!(
+            std::str::from_utf8(&hex_16(&[0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x00, 0x10, 0xff, 0xa0, 0x0b, 0x42, 0x7e, 0x9c])).unwrap(),
+            "0123456789abcdef0010ffa00b427e9c"
+        );
+        let g = GraphicsState { sample_mask: 9, depth_bounds: true, ..Default::default() };
+        let mut raw = Vec::new();
+        g.put(&mut raw);
+        let mut cache = GraphicsStates::default();
+        let (s1, d1) = cache.get(&raw).expect("first decode");
+        let (s2, d2) = cache.get(&raw).expect("cached decode");
+        assert!(Arc::ptr_eq(&s1, &s2));
+        assert_eq!(d1, d2);
+        assert_eq!(d1, g.describe());
+    }
+
+    #[test]
+    fn corrupt_input_element_count_is_rejected() {
+        let mut raw = Vec::new();
+        GraphicsState::default().put(&mut raw);
+        let count_pos = raw.len() - 1;
+        raw[count_pos] = 65;
+        assert!(GraphicsState::get(&raw).is_none());
     }
 }

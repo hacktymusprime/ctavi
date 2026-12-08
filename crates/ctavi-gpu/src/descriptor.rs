@@ -1268,13 +1268,15 @@ pub(crate) fn constant_slots_batch(
 /// console structure at `console_va` at the host structure `host_va`, just
 /// built or made again elsewhere ([`host::HostHeap::refresh_tlas`]). (Ported
 /// from Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0; original by dakisback2 ecc49d5b.)
+/// Returns `true` if any descriptor heap slot was updated.
 #[cfg(windows)]
 pub(crate) fn refresh_tlas_views(
     console_va: u64,
     host_va: u64,
     kept: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-) {
+) -> bool {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut any = false;
     for &(_, _, at) in heaps.iter() {
         // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
         // the write lock on `SHADER_HEAPS`.
@@ -1282,9 +1284,10 @@ pub(crate) fn refresh_tlas_views(
         if !heap.samplers()
             && let Some(Some(host)) = heap.host.get()
         {
-            host.refresh_tlas(console_va, host_va, kept);
+            any |= host.refresh_tlas(console_va, host_va, kept);
         }
     }
+    any
 }
 
 #[cfg(windows)]
